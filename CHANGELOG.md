@@ -10,7 +10,7 @@ and this project uses [Semantic Versioning](https://semver.org/).
 ### Added
 
 - **ACA marketplace facility database** (`aca/`): which facilities insurers list for marketplace
-  plans, starting with Arizona 2027. Its own DuckDB database, with five quality checks and a
+  plans in the 29 HealthCare.gov states, 2027. Its own DuckDB database, with five quality checks and a
   High / Medium / Low rating for every facility. See `aca/README.md`.
 - **Click a dot to see who the providers are (private lookup).** `build-map-data
   --private-out DIR` also writes `providers_private.parquet` (name, credentials, specialty,

@@ -6,22 +6,31 @@
 CREATE MACRO clean_text(t) AS
     nullif(trim(regexp_replace(upper(t), '[^A-Z0-9]+', ' ', 'g')), '');
 
--- Same street, one spelling: "908-A W ..." is number 908, and every kind of highway is HWY.
+-- The house number without letters: "908-A W Elm" is 908, "7900NW 27th" is 7900 NW 27th, and
+-- Wisconsin's grid number "N88 W14275 Main" is 8814275.
+CREATE MACRO plain_number(address) AS
+    regexp_replace(regexp_replace(regexp_replace(
+        trim(upper(address)),
+        '^[NSEW] ?([0-9]+) ?[NSEW] ?([0-9]+)', '\1\2'),
+        '^[NSEW] ?([0-9]{3,})', '\1'),
+        '^([0-9]+)(?:(NE|NW|SE|SW)|-?[A-Z]\b)', '\1 \2 ');
+
+-- One spelling for each kind of road: highways and state roads, county roads, farm roads.
 CREATE MACRO plain_street(address) AS
-    regexp_replace(
-        regexp_replace(
-            clean_text(regexp_replace(upper(address), '^\s*([0-9]+)-?[A-Z]\b', '\1')),
-            '\b(US |STATE |AZ )*(HWY|HIGHWAY|ROUTE|RTE|RT)( US)?\b', 'HWY'
-        ),
-        '\bAVENUE\b', 'AVE'
-    );
+    regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(
+        clean_text(plain_number(address)),
+        '\b(?:STATE (?:ROAD|RD)|SR|(?:(?:US|STATE|[A-Z]{2}) )*(?:HWY|HIGHWAY|ROUTE|RTE|RT)(?: US)?|US)\b( [0-9]+)', 'HWY\1'),
+        '\b(?:COUNTY (?:ROAD|RD)|CO RD|CR)\b', 'CR'),
+        '\b(?:FARM TO MARKET|FM)(?: ROAD| RD)?\b', 'FM'),
+        '\bAVENUE\b', 'AVE'),
+        '\bSAINT\b', 'ST');
 
 -- "1400 S. Dobson Rd, Ste 2" and "1400 South Dobson Road" both become "1400 DOBSON".
 CREATE MACRO street_key(address) AS
     nullif(regexp_replace(
         regexp_extract(
             plain_street(address),
-            '^[0-9]+ (?:(?:N|S|E|W|NE|NW|SE|SW|NORTH|SOUTH|EAST|WEST) )?(?:HWY [0-9]+|AVE [A-Z]\b|[A-Z0-9]+)'
+            '^[0-9]+ (?:(?:N|S|E|W|NE|NW|SE|SW|NORTH|SOUTH|EAST|WEST) )?(?:(?:HWY|CR|FM) [0-9]+|AVE [A-Z]\b|[A-Z0-9]+)'
         ),
         ' (N|S|E|W|NE|NW|SE|SW|NORTH|SOUTH|EAST|WEST) ', ' '
     ), '');
@@ -33,7 +42,7 @@ CREATE MACRO address_key(address, zip) AS
 
 CREATE TABLE plans AS
 SELECT *
-FROM read_csv(getvariable('raw') || '/plans.csv', all_varchar = true);
+FROM read_csv(getvariable('raw') || '/plans.csv', all_varchar = true, quote = '"', escape = '"');
 
 CREATE TABLE source_files AS
 SELECT
@@ -42,11 +51,11 @@ SELECT
     status,
     records::BIGINT AS records_read,
     kept::BIGINT AS facilities_kept
-FROM read_csv(getvariable('raw') || '/source_files.csv', all_varchar = true);
+FROM read_csv(getvariable('raw') || '/source_files.csv', all_varchar = true, quote = '"', escape = '"');
 
 CREATE TABLE official_facilities AS
 SELECT *, address_key(address, zip) AS address_key
-FROM read_csv(getvariable('raw') || '/official.csv', all_varchar = true);
+FROM read_csv(getvariable('raw') || '/official.csv', all_varchar = true, quote = '"', escape = '"');
 
 CREATE TABLE nppes AS
 SELECT *
@@ -113,7 +122,7 @@ SELECT
         ELSE 'Kept'
     END AS outcome,
     -- Same NPI at the same street address is one facility, however it is spelled.
-    md5(l.npi || '|' || coalesce(address_key(l.address, l.zip), clean_text(l.address) || ' ' || l.zip))[:12]
+    md5(l.state || '|' || l.npi || '|' || coalesce(address_key(l.address, l.zip), clean_text(l.address) || ' ' || l.zip))[:12]
         AS facility_id
 FROM listings l
 LEFT JOIN plans p USING (plan_id);

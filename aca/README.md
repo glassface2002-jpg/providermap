@@ -1,22 +1,26 @@
 # ACA marketplace facilities
 
 Which facilities do insurers list for ACA marketplace plans, and how much can each listing be
-trusted? This builds one DuckDB database per state and plan year. It is separate from the
-provider database: nothing here reads or writes `providermap.db`.
+trusted? This builds one DuckDB database per state and plan year, plus one with every state together. It is
+separate from the provider database: nothing here reads or writes `providermap.db`.
 
 ```bash
 pip install -e ".[aca]"
-python -m aca.run AZ 2027               # download, build, report
-python -m aca.run AZ 2027 --step build  # rebuild from the files already downloaded
+python -m aca.run AZ 2027                # one state: download, build, report
+python -m aca.run ALL 2027               # every state on HealthCare.gov
+python -m aca.run ALL 2027 --step build  # rebuild from the files already downloaded
 ```
 
-The result is `database/aca/aca_az_2027.duckdb` (not in git). A download reads about 10 GB and
-takes around 15 minutes. If it stops, run it again and it continues where it left off.
+The results are `database/aca/aca_az_2027.duckdb` and so on, and `aca_all_2027.duckdb` (not in
+git). All 29 states read about 75 GB, which takes about an hour, and building them takes about
+5 minutes. If a download stops, run it again and it continues where it left off. If one file
+failed, the insurer shows as `Partial`: run that state again.
 
 ## How it works
 
 1. **Plans:** CMS's plan file says which medical plans are sold on the state's marketplace.
-2. **Listings:** CMS's link file leads to each insurer's directory. Only facility records for
+2. **Listings:** CMS's link file leads to each insurer's directory. Many insurers share one file
+   between states, so each file is read once and split by state. Only facility records for
    those plans are kept.
 3. **Checks:** every facility is compared with the national NPI registry and with Medicare's
    lists of hospitals, nursing homes, dialysis centers and more.
@@ -60,4 +64,9 @@ That can be an old owner the insurer never updated, or a second NPI for the same
 - It shows what insurers publish. Being listed does not prove a facility accepts a plan today.
 - `category` follows the NPI. A clinic that bills under a hospital's NPI shows as Hospital, so do
   not read the Hospital count as a number of hospitals.
-- UnitedHealthcare blocks automated downloads, so its plans are marked `Missing`.
+- It covers the 29 states on HealthCare.gov. The other states and DC run their own marketplaces.
+- UnitedHealthcare, Blue Cross NC, Wellmark (Iowa and South Dakota) and MercyCare (Wisconsin) do
+  not allow automated downloads, so their plans are marked `Missing`. Check `issuers` before
+  comparing states.
+- West Virginia, Delaware and Wyoming are nearly all Low because their main insurers' files were
+  last updated in September 2026. `rating_reason` separates that from an address problem.

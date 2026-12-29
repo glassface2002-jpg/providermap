@@ -1,13 +1,16 @@
-"""Build the ACA marketplace facility database for one state.
+"""Build the ACA marketplace facility databases, one per state plus one of all of them.
 
-    python -m aca.run AZ 2027              # download, build and report
-    python -m aca.run AZ 2027 --step build # rebuild from files already downloaded
+    python -m aca.run AZ 2027               # download, build and report
+    python -m aca.run TX FL 2027            # several states, each insurer file is read once
+    python -m aca.run ALL 2027              # every state on HealthCare.gov
+    python -m aca.run ALL 2027 --step build # rebuild from files already downloaded
 """
 
 from __future__ import annotations
 
 import argparse
 import shutil
+from concurrent.futures import ProcessPoolExecutor
 from datetime import date
 from pathlib import Path
 
@@ -17,6 +20,11 @@ from . import download
 
 HERE = Path(__file__).parent
 DATA = HERE.parent / "database" / "aca"
+
+# The states whose 2027 marketplace runs on HealthCare.gov. The others run their own.
+STATES = (
+    "AK AL AR AZ DE FL HI IA IN KS LA MI MO MS MT NC ND NE NH OH OK SC SD TN TX UT WI WV WY"
+).split()
 
 # Each of these must find nothing, or the build stops and the old database stays.
 MUST_BE_EMPTY = {
@@ -50,6 +58,36 @@ def build(raw: Path, database: Path, state: str, year: int, as_of: date) -> None
     draft.replace(database)
 
 
+def build_state(state: str, year: int) -> str:
+    """Build one state. Returns what went wrong, or nothing."""
+    raw = DATA / f"{state}_{year}"
+    try:
+        as_of = date.fromisoformat((raw / "downloaded_on.txt").read_text(encoding="utf-8").strip())
+        build(raw, database_path(state, year), state, year, as_of)
+    except (OSError, RuntimeError, duckdb.Error) as exc:
+        return f"{state}: {exc}"
+    return ""
+
+
+def combine(databases: dict[str, Path], target: Path) -> None:
+    """Put every state's tables in one database, with a state column."""
+    draft = target.with_suffix(".draft")
+    draft.unlink(missing_ok=True)
+    con = duckdb.connect(str(draft))
+    for number, (state, path) in enumerate(databases.items()):
+        con.execute(f"ATTACH '{path.as_posix()}' AS one_state (READ_ONLY)")
+        for table in ("facilities", "facility_plans", "plans", "issuers", "quality_log"):
+            columns = "*" if table == "facilities" else f"'{state}' AS state, *"
+            start = f"CREATE TABLE {table} AS" if number == 0 else f"INSERT INTO {table}"
+            con.execute(f"{start} SELECT {columns} FROM one_state.{table}")
+        con.execute("DETACH one_state")
+    repeated = con.execute(MUST_BE_EMPTY["a facility appears twice"]).fetchone()
+    con.close()
+    if repeated:
+        raise RuntimeError("Combining stopped: a facility appears twice")
+    draft.replace(target)
+
+
 def report(database: Path) -> None:
     con = duckdb.connect(str(database), read_only=True)
     for title, sql in {
@@ -62,41 +100,59 @@ def report(database: Path) -> None:
         "Quality log": "SELECT step, detail, sum(row_count)::BIGINT AS row_count FROM quality_log GROUP BY ALL ORDER BY 1, 3 DESC",
     }.items():
         print(f"\n{title}")
-        con.sql(sql).show(max_rows=50, max_width=160)
+        con.sql(sql).show(max_rows=200, max_width=160)
     con.close()
+
+
+def download_states(states: list[str], year: int) -> None:
+    folders = {state: DATA / f"{state}_{year}" for state in states}
+    progress = DATA / f"progress_{year}"
+    for raw in folders.values():
+        if (raw / "downloaded_on.txt").exists():  # finished before, so start fresh
+            (raw / "downloaded_on.txt").unlink()
+            shutil.rmtree(raw / "facilities", ignore_errors=True)
+    with download.new_client() as client:
+        print("Plans and insurers", flush=True)
+        download.download_plans(client, folders, year)
+        print("Official facility lists", flush=True)
+        download.download_official_lists(client, folders)
+        print("Insurer files", flush=True)
+        download.download_facilities(client, folders, progress)
+        print("NPI registry", flush=True)
+        archive = download.download_registry(client, DATA / "shared", date.today())
+        download.extract_registry(archive, folders)
+    for raw in folders.values():
+        (raw / "downloaded_on.txt").write_text(date.today().isoformat(), encoding="utf-8")
+    shutil.rmtree(progress)
+
+
+def database_path(state: str, year: int) -> Path:
+    return DATA / f"aca_{state.lower()}_{year}.duckdb"
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])  # type: ignore[union-attr]
-    parser.add_argument("state", type=str.upper)
+    parser.add_argument("states", nargs="+", type=str.upper, help="like AZ, or ALL")
     parser.add_argument("year", type=int)
     parser.add_argument("--step", choices=["all", "download", "build", "report"], default="all")
     args = parser.parse_args()
 
-    raw = DATA / f"{args.state}_{args.year}"
-    database = DATA / f"aca_{args.state.lower()}_{args.year}.duckdb"
-    stamp = raw / "downloaded_on.txt"
+    states = STATES if args.states == ["ALL"] else args.states
+    everything = DATA / f"aca_all_{args.year}.duckdb"
 
     if args.step in ("all", "download"):
-        if stamp.exists():  # the last download finished, so start fresh instead of resuming
-            stamp.unlink()
-            shutil.rmtree(raw / "facilities", ignore_errors=True)
-        with download.new_client() as client:
-            print("Plans and insurers")
-            download.download_plans(client, raw, args.state, args.year)
-            print("Official facility lists")
-            download.download_official_lists(client, raw, args.state)
-            print("Insurer files")
-            download.download_facilities(client, raw, args.state)
-            print("NPI registry")
-            archive = download.download_registry(client, DATA / "shared", date.today())
-            download.extract_registry(archive, raw, args.state)
-        stamp.write_text(date.today().isoformat(), encoding="utf-8")
+        download_states(states, args.year)
     if args.step in ("all", "build"):
-        as_of = date.fromisoformat(stamp.read_text(encoding="utf-8").strip())
-        build(raw, database, args.state, args.year, as_of)
-    if args.step in ("all", "build", "report"):
-        report(database)
+        with ProcessPoolExecutor(min(3, len(states))) as processes:
+            problems = [
+                p for p in processes.map(build_state, states, [args.year] * len(states)) if p
+            ]
+        built = {s: database_path(s, args.year) for s in STATES}
+        combine({s: path for s, path in built.items() if path.exists()}, everything)
+        if problems:
+            raise SystemExit("\n".join(problems))
+    if args.step != "download":
+        report(database_path(states[0], args.year) if len(states) == 1 else everything)
 
 
 if __name__ == "__main__":

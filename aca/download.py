@@ -1,22 +1,23 @@
 """Step 1: download everything the ACA database is built from.
 
-Insurer files are huge (gigabytes) and mostly about other states or individual
-doctors, so each one is read as a stream and only the facility records for this
-state's plans are saved.
+Insurer files are huge (gigabytes), mostly about individual doctors, and often cover
+many states. So each file is read once, as a stream, and only the facility records
+are saved, in the folder of every state they belong to.
 """
 
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import re
 import zipfile
 from collections.abc import Iterable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import httpx
 import openpyxl
@@ -109,11 +110,6 @@ def iter_records(chunks: Iterable[str]) -> Iterator[dict[str, Any]]:
         raise ValueError("file ended early")
 
 
-def plan_states(record: dict[str, Any]) -> set[str]:
-    """States of a record's plans: a plan ID is a 5-digit insurer, the state, then a number."""
-    return {str(p.get("plan_id", ""))[5:7] for p in record.get("plans") or []}
-
-
 def facility_for_state(record: dict[str, Any], issuer: str, state: str) -> dict[str, Any] | None:
     """Keep a record only if it is a facility listed under this insurer's plans here."""
     if str(record.get("type", "")).upper() != "FACILITY":
@@ -146,88 +142,97 @@ def facility_for_state(record: dict[str, Any], issuer: str, state: str) -> dict[
 # ---------------------------------------------------------------- plans and insurers
 
 
-def download_plans(client: httpx.Client, raw: Path, state: str, year: int) -> None:
+def download_plans(client: httpx.Client, folders: dict[str, Path], year: int) -> None:
     """CMS's own list of plans and of each insurer's directory link."""
     body = client.get(PUF_URL.format(year=year, name="plan-attributes-puf")).raise_for_status()
     with zipfile.ZipFile(io.BytesIO(body.content)) as archive:
         name = next(n for n in archive.namelist() if n.lower().endswith(".csv"))
         text = archive.read(name).decode("utf-8-sig", "replace")
-    plans = {
-        row["StandardComponentId"]: {
-            "plan_id": row["StandardComponentId"],
-            "issuer_id": row["IssuerId"],
-            "issuer_name": row["IssuerMarketPlaceMarketingName"],
-            "plan_name": row["PlanMarketingName"],
-            "plan_type": row["PlanType"],
-            "metal_level": row["MetalLevel"],
-            "network_id": row["NetworkId"],
-        }
-        for row in csv.DictReader(io.StringIO(text))
-        if row["StateCode"] == state
-        and row["MarketCoverage"] == "Individual"
-        and row["DentalOnlyPlan"] == "No"
-        and row["QHPNonQHPTypeId"] in ("Both", "On the Exchange")
-    }
-    if not plans:
-        raise RuntimeError(f"CMS lists no {year} medical plans for {state}")
-    write_csv(raw / "plans.csv", list(plans.values()), list(next(iter(plans.values()))))
+    plans: dict[str, dict[str, dict[str, str]]] = {}
+    for row in csv.DictReader(io.StringIO(text)):
+        if (
+            row["MarketCoverage"] == "Individual"
+            and row["DentalOnlyPlan"] == "No"
+            and row["QHPNonQHPTypeId"] in ("Both", "On the Exchange")
+        ):
+            plans.setdefault(row["StateCode"], {})[row["StandardComponentId"]] = {
+                "plan_id": row["StandardComponentId"],
+                "issuer_id": row["IssuerId"],
+                "issuer_name": row["IssuerMarketPlaceMarketingName"],
+                "plan_name": row["PlanMarketingName"],
+                "plan_type": row["PlanType"],
+                "metal_level": row["MetalLevel"],
+                "network_id": row["NetworkId"],
+            }
 
     body = client.get(PUF_URL.format(year=year, name="machine-readable-url-puf")).raise_for_status()
     with zipfile.ZipFile(io.BytesIO(body.content)) as archive:
         name = next(n for n in archive.namelist() if n.lower().endswith(".xlsx"))
         book = openpyxl.load_workbook(io.BytesIO(archive.read(name)), read_only=True)
-    links = {}
+    links = {}  # an insurer ID belongs to one state, so the ID alone is enough
     for sheet in book.worksheets:
         for cells in sheet.iter_rows(values_only=True):
             values = [str(v).strip() for v in cells if v is not None]
             url = next((v for v in values if v.lower().startswith("http")), None)
             issuer = next((v for v in values if re.fullmatch(r"\d{5}", v)), None)
-            if url and issuer and state in values:
+            if url and issuer:
                 links[issuer] = url
 
-    issuers = {p["issuer_id"]: p["issuer_name"] for p in plans.values()}
-    write_csv(
-        raw / "issuers.csv",
-        [{"issuer_id": i, "issuer_name": n, "index_url": links.get(i)} for i, n in issuers.items()],
-        ["issuer_id", "issuer_name", "index_url"],
-    )
+    for state, raw in folders.items():
+        if state not in plans:
+            raise RuntimeError(f"CMS lists no {year} medical plans for {state}")
+        rows = list(plans[state].values())
+        write_csv(raw / "plans.csv", rows, list(rows[0]))
+        issuers = {p["issuer_id"]: p["issuer_name"] for p in rows}
+        write_csv(
+            raw / "issuers.csv",
+            [
+                {"issuer_id": i, "issuer_name": n, "index_url": links.get(i)}
+                for i, n in issuers.items()
+            ],
+            ["issuer_id", "issuer_name", "index_url"],
+        )
 
 
 def download_provider_file(
-    client: httpx.Client, url: str, target: Path, issuer: str, *, state: str
+    client: httpx.Client, url: str, log_path: Path, targets: dict[str, Path]
 ) -> dict[str, Any]:
-    """Stream one insurer file and save its facilities. Finished files are not re-read."""
-    log_path = target.with_suffix(".log.json")
+    """Stream one insurer file and save its facilities. Finished files are not re-read.
+
+    ``targets`` says where each insurer's facilities go. Its keys look like "13877AZ".
+    """
+    wanted = sorted(targets)
     if log_path.exists():
         saved: dict[str, Any] = json.loads(log_path.read_text(encoding="utf-8"))
-        if saved["status"].startswith(("ok", "skipped")):
+        if (saved["url"], saved["wanted"]) == (url, wanted) and saved["status"].startswith(
+            ("ok", "skipped")
+        ):
             return saved
-    result: dict[str, Any] = {
-        "issuer_id": issuer,
-        "url": url,
-        "status": "",
-        "records": 0,
-        "kept": 0,
-    }
+    wanted_states = {key[5:] for key in wanted}
+    result: dict[str, Any] = {"url": url, "wanted": wanted}
     for _attempt in range(3):
-        result.update(records=0, kept=0)
+        result.update(status="ok", records=0, kept=dict.fromkeys(wanted, 0))
+        for target in targets.values():
+            target.unlink(missing_ok=True)
+        files: dict[str, IO[str]] = {}
         try:
-            with (
-                client.stream("GET", url) as response,
-                target.open("w", encoding="utf-8") as out,
-            ):
+            with client.stream("GET", url) as response:
                 response.raise_for_status()
                 states: set[str] = set()
-                result["status"] = "ok"
                 for record in iter_records(response.iter_text(chunk_size=1_000_000)):
                     result["records"] += 1
-                    kept = facility_for_state(record, issuer, state)
-                    if kept:
-                        result["kept"] += 1
-                        out.write(json.dumps(kept) + "\n")
+                    listed = {str(p.get("plan_id", ""))[:7] for p in record.get("plans") or []}
+                    for key in listed & targets.keys():
+                        kept = facility_for_state(record, key[:5], key[5:])
+                        if kept:
+                            if key not in files:
+                                targets[key].parent.mkdir(parents=True, exist_ok=True)
+                                files[key] = targets[key].open("w", encoding="utf-8")
+                            files[key].write(json.dumps(kept) + "\n")
+                            result["kept"][key] += 1
                     if result["records"] <= ONE_STATE_SAMPLE:
-                        states |= plan_states(record)
-                    elif len(states) == 1 and state not in states:
+                        states |= {key[5:] for key in listed}
+                    elif len(states) == 1 and not states & wanted_states:
                         result["status"] = f"skipped, only lists {states.pop()}"
                         break
             break
@@ -236,46 +241,114 @@ def download_provider_file(
             break  # the insurer said no, so do not push
         except (httpx.HTTPError, ValueError) as exc:
             result["status"] = f"{type(exc).__name__}: {exc}"[:120]
+        finally:
+            for file in files.values():
+                file.close()
     if not result["status"].startswith(("ok", "skipped")):
-        target.unlink(missing_ok=True)  # never keep half a file
+        for target in targets.values():
+            target.unlink(missing_ok=True)  # never keep half a file
+        result["kept"] = dict.fromkeys(wanted, 0)
     log_path.write_text(json.dumps(result), encoding="utf-8")
     return result
 
 
-def download_facilities(client: httpx.Client, raw: Path, state: str, workers: int = 12) -> None:
-    with (raw / "issuers.csv").open(encoding="utf-8") as fh:
-        issuers = list(csv.DictReader(fh))
-    log: list[dict[str, Any]] = []
-    jobs: list[tuple[str, Path, str]] = []
-    for issuer in issuers:
-        issuer_id, index_url = issuer["issuer_id"], issuer["index_url"]
-        try:
-            if not index_url:
-                raise ValueError("no link in the CMS list")
-            response = client.get(index_url)
-            response.raise_for_status()
-            urls = json.loads(response.content.decode("utf-8-sig"))["provider_urls"]
-        except (httpx.HTTPError, ValueError, KeyError) as exc:
-            status = (
-                f"http {exc.response.status_code}"
-                if isinstance(exc, httpx.HTTPStatusError)
-                else f"{type(exc).__name__}: {exc}"[:120]
-            )
-            log.append({"issuer_id": issuer_id, "url": index_url, "status": status})
-            continue
-        folder = raw / "facilities" / issuer_id
-        folder.mkdir(parents=True, exist_ok=True)
-        for number, url in enumerate(dict.fromkeys(u.strip() for u in urls)):
-            if PEOPLE_ONLY_FILE.search(url):
-                log.append({"issuer_id": issuer_id, "url": url, "status": "skipped, people only"})
-            else:
-                jobs.append((url, folder / f"{number:04}.jsonl", issuer_id))
+def download_job(job: tuple[str, Path, dict[str, Path]]) -> dict[str, Any]:
+    with new_client() as client:
+        return download_provider_file(client, *job)
 
+
+def read_index(client: httpx.Client, index_url: str) -> tuple[list[str], str]:
+    """The provider files an insurer's index page points to, or what went wrong."""
+    try:
+        if not index_url:
+            raise ValueError("no link in the CMS list")
+        response = client.get(index_url).raise_for_status()
+        urls = json.loads(response.content.decode("utf-8-sig"))["provider_urls"]
+        return list(dict.fromkeys(u.strip() for u in urls)), "ok"
+    except httpx.HTTPStatusError as exc:
+        return [], f"http {exc.response.status_code}"
+    except json.JSONDecodeError:
+        return [], "sent a web page instead of data"
+    except (httpx.HTTPError, ValueError, KeyError) as exc:
+        return [], f"{type(exc).__name__}: {exc}"[:120]
+
+
+def take_turns(jobs: list[Any], owners: list[str]) -> list[Any]:
+    """Reorder jobs so the insurers alternate and no website gets all the requests at once."""
+    seen: dict[str, int] = {}
+    turns = []
+    for number, owner in enumerate(owners):
+        seen[owner] = seen.get(owner, 0) + 1
+        turns.append((seen[owner], number))
+    return [jobs[number] for _, number in sorted(turns)]
+
+
+def download_facilities(
+    client: httpx.Client, folders: dict[str, Path], progress: Path, workers: int = 10
+) -> None:
+    """Read every insurer file once. ``progress`` holds one small log per finished file."""
+    progress.mkdir(parents=True, exist_ok=True)
+    indexes: dict[str, list[str]] = {}
+    for state, raw in folders.items():
+        with (raw / "issuers.csv").open(encoding="utf-8") as fh:
+            for issuer in csv.DictReader(fh):
+                indexes.setdefault(issuer["index_url"], []).append(issuer["issuer_id"] + state)
+
+    log: dict[str, list[dict[str, Any]]] = {state: [] for state in folders}
+
+    def note(keys: list[str], url: str, status: str, **counts: int) -> None:
+        for key in keys:
+            log[key[5:]].append({"issuer_id": key[:5], "url": url, "status": status, **counts})
+
+    names: dict[str, str] = {}
+    wanted: dict[str, list[str]] = {}
+    owners: dict[str, str] = {}
     with ThreadPoolExecutor(workers) as pool:
-        for result in pool.map(lambda job: download_provider_file(client, *job, state=state), jobs):
-            log.append(result)
-            print(f"  {result['issuer_id']} {result['status']}: kept {result['kept']}", flush=True)
-    write_csv(raw / "source_files.csv", log, ["issuer_id", "url", "status", "records", "kept"])
+        answers = list(pool.map(lambda url: read_index(client, url), indexes))
+    for (index_url, keys), (urls, problem) in zip(indexes.items(), answers, strict=True):
+        if problem != "ok":
+            note(keys, index_url, problem)
+        prefix = hashlib.md5(index_url.encode()).hexdigest()[:8]
+        for number, url in enumerate(urls):
+            if PEOPLE_ONLY_FILE.search(url):
+                note(keys, url, "skipped, people only")
+                continue
+            names.setdefault(url, f"{prefix}_{number:04}")
+            owners.setdefault(url, index_url)
+            wanted.setdefault(url, []).extend(keys)
+
+    jobs = [
+        (
+            url,
+            progress / f"{names[url]}.json",
+            {
+                key: folders[key[5:]] / "facilities" / key[:5] / f"{names[url]}.jsonl"
+                for key in keys
+            },
+        )
+        for url, keys in wanted.items()
+    ]
+    jobs = take_turns(jobs, list(owners.values()))
+    with ProcessPoolExecutor(workers) as processes:
+        waiting = [processes.submit(download_job, job) for job in jobs]
+        for done, future in enumerate(as_completed(waiting), 1):
+            result = future.result()
+            for key in result["wanted"]:
+                note(
+                    [key],
+                    result["url"],
+                    result["status"],
+                    records=result["records"],
+                    kept=result["kept"][key],
+                )
+            print(
+                f"  {done}/{len(jobs)} {result['url'][8:60]} {result['status']}: "
+                f"kept {sum(result['kept'].values())}",
+                flush=True,
+            )
+    for state, raw in folders.items():
+        rows = sorted(log[state], key=lambda row: (row["issuer_id"], row["url"] or ""))
+        write_csv(raw / "source_files.csv", rows, ["issuer_id", "url", "status", "records", "kept"])
 
 
 # ---------------------------------------------------------------- official lists
@@ -298,15 +371,16 @@ def read_csv_url(client: httpx.Client, url: str) -> list[dict[str, str]]:
     return list(csv.DictReader(io.StringIO(body.decode("utf-8-sig", "replace"))))
 
 
-def download_official_lists(client: httpx.Client, raw: Path, state: str) -> None:
+def download_official_lists(client: httpx.Client, folders: dict[str, Path]) -> None:
     """Medicare's own facility lists, used to confirm that a listed place is real."""
     rows: list[dict[str, Any]] = []
     catalog = client.get(CMS_CATALOG_URL).raise_for_status().json()["dataset"]
     for category, title in ENROLLMENT_LISTS.items():
         for row in read_csv_url(client, latest_enrollment_url(catalog, title)):
-            if row["STATE"] == state:
+            if row["STATE"] in folders:
                 rows.append(
                     {
+                        "state": row["STATE"],
                         "category": category,
                         "ccn": row["CCN"],
                         "npi": row["NPI"],
@@ -320,7 +394,7 @@ def download_official_lists(client: httpx.Client, raw: Path, state: str) -> None
     def provider_data(dataset_id: str) -> list[dict[str, str]]:
         meta = client.get(CMS_DATASET_URL.format(dataset_id=dataset_id)).raise_for_status().json()
         found = read_csv_url(client, meta["distribution"][0]["downloadURL"])
-        return [r for r in found if r["State"] == state]
+        return [r for r in found if r["State"] in folders]
 
     centers = provider_data(SURGERY_CENTERS_ID)
     newest = max(r["Year"] for r in centers)
@@ -328,6 +402,7 @@ def download_official_lists(client: httpx.Client, raw: Path, state: str) -> None
         if row["Year"] == newest:
             rows.append(
                 {
+                    "state": row["State"],
                     "category": "Surgery center",
                     "ccn": row["Facility ID"],
                     "npi": row["NPI"],
@@ -339,6 +414,7 @@ def download_official_lists(client: httpx.Client, raw: Path, state: str) -> None
     for row in provider_data(DIALYSIS_ID):
         rows.append(
             {
+                "state": row["State"],
                 "category": "Dialysis",
                 "ccn": row["CMS Certification Number (CCN)"],
                 "name": row["Facility Name"],
@@ -347,9 +423,9 @@ def download_official_lists(client: httpx.Client, raw: Path, state: str) -> None
                 "zip": row["ZIP Code"][:5],
             }
         )
-    write_csv(
-        raw / "official.csv", rows, ["category", "ccn", "npi", "name", "address", "city", "zip"]
-    )
+    columns = ["category", "ccn", "npi", "name", "address", "city", "zip"]
+    for state, raw in folders.items():
+        write_csv(raw / "official.csv", [r for r in rows if r["state"] == state], columns)
 
 
 # ---------------------------------------------------------------- NPI registry
@@ -420,9 +496,13 @@ def simplify_registry_row(row: dict[str, str]) -> dict[str, Any]:
     }
 
 
-def extract_registry(archive_path: Path, raw: Path, state: str) -> None:
+def extract_registry(archive_path: Path, folders: dict[str, Path]) -> None:
     """Save the registry's record, with every practice address, for each listed NPI."""
-    wanted = listed_npis(raw, state)
+    with ProcessPoolExecutor(min(8, len(folders))) as processes:
+        listed = dict(
+            zip(folders, processes.map(listed_npis, folders.values(), folders), strict=True)
+        )
+    wanted = set().union(*listed.values())
     with zipfile.ZipFile(archive_path) as archive:
         found = {
             row["NPI"]: simplify_registry_row(row)
@@ -435,7 +515,8 @@ def extract_registry(archive_path: Path, raw: Path, state: str) -> None:
                     "zip": row["Provider Secondary Practice Location Address - Postal Code"][:5],
                 }
             )
-    with (raw / "nppes.jsonl").open("w", encoding="utf-8") as out:
-        for npi in sorted(wanted):
-            out.write(json.dumps(found.get(npi) or {"npi": npi, "places": []}) + "\n")
+    for state, raw in folders.items():
+        with (raw / "nppes.jsonl").open("w", encoding="utf-8") as out:
+            for npi in sorted(listed[state]):
+                out.write(json.dumps(found.get(npi) or {"npi": npi, "places": []}) + "\n")
     print(f"  {len(found)} of {len(wanted)} NPIs are in the registry", flush=True)

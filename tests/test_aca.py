@@ -12,7 +12,7 @@ import pytest
 duckdb = pytest.importorskip("duckdb")
 
 from aca import download  # noqa: E402
-from aca.run import build  # noqa: E402
+from aca.run import build, combine  # noqa: E402
 
 PLAN = "11111AZ0010001"
 HOSPITAL, CLINIC, PERSON, CLOSED = "1000000001", "1000000002", "1000000003", "1000000004"
@@ -168,17 +168,68 @@ def test_spelling_variants_merge_and_nothing_disappears_silently(tmp_path):
     assert con.execute(merged).fetchone() == (1,)
 
 
-def test_a_blocked_insurer_is_shown_as_missing(tmp_path):
+def test_quotes_inside_an_official_address_are_read(tmp_path):
+    row = f'Hospital,030001,{HOSPITAL},BIG HOSPITAL,"100 Main St ""A""",PHOENIX,85001\n'
     con = build_database(
         tmp_path,
-        [listing(HOSPITAL, "100 N Main St")],
-        [registry(HOSPITAL, "100 N MAIN ST", "282N00000X")],
+        [listing(HOSPITAL, "100 Main St")],
+        [registry(HOSPITAL, "9 OTHER ST", "282N00000X")],
+        **{"official.csv": "category,ccn,npi,name,address,city,zip\n" + row},
+    )
+    assert ratings(con)[HOSPITAL][0] == "High"
+
+
+@pytest.mark.parametrize(
+    ("facilities", "status", "problem"),
+    [(50, "Loaded", None), (49, "Partial", "lists very few facilities")],
+)
+def test_blocked_and_nearly_empty_insurers_are_flagged(tmp_path, facilities, status, problem):
+    con = build_database(
+        tmp_path,
+        [listing(HOSPITAL, f"{n} Main St") for n in range(1, facilities + 1)],
+        [registry(HOSPITAL, "1 MAIN ST", "282N00000X")],
     )
     rows = con.execute("SELECT issuer_id, status, problem, facilities FROM issuers ORDER BY 1")
     assert rows.fetchall() == [
-        ("11111", "Loaded", None, 1),
+        ("11111", status, problem, facilities),
         ("22222", "Missing", "http 403", 0),
     ]
+
+
+def test_states_are_combined_only_if_every_facility_is_unique(tmp_path):
+    build_database(
+        tmp_path,
+        [listing(HOSPITAL, "100 N Main St")],
+        [registry(HOSPITAL, "100 N MAIN ST", "282N00000X")],
+    ).close()
+    one, everything = tmp_path / "aca.duckdb", tmp_path / "all.duckdb"
+    combine({"AZ": one}, everything)
+    with duckdb.connect(str(everything), read_only=True) as con:
+        assert con.execute("SELECT DISTINCT state FROM issuers").fetchall() == [("AZ",)]
+    with pytest.raises(RuntimeError, match="twice"):
+        combine({"AZ": one, "TX": one}, everything)
+
+
+def test_an_insurer_without_facilities_is_not_called_loaded(tmp_path):
+    last_year = [{"plan_id": PLAN, "tier": "T", "years": [2026]}]
+    con = build_database(
+        tmp_path,
+        [
+            listing(HOSPITAL, "100 N Main St", plans=last_year),
+            listing(
+                CLINIC,
+                "5 Elm St",
+                issuer_id="22222",
+                plans=[{"plan_id": "22222AZ0010001", "tier": "T", "years": [2027]}],
+            ),
+        ],
+        [
+            registry(HOSPITAL, "100 N MAIN ST", "282N00000X"),
+            registry(CLINIC, "5 ELM ST", "261Q00000X"),
+        ],
+    )
+    row = con.execute("SELECT status, problem FROM issuers WHERE issuer_id = '11111'").fetchone()
+    assert row == ("Missing", "its files list no facilities for these plans")
 
 
 def test_a_failed_build_keeps_the_old_database(tmp_path):
@@ -248,9 +299,41 @@ def test_other_states_files_are_left_early_but_mixed_files_are_read(tmp_path, st
     ]
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json=records))
     with httpx.Client(transport=transport) as client:
-        target = tmp_path / "0000.jsonl"
-        result = download.download_provider_file(client, "https://x", target, "11111", state="AZ")
-    assert (result["status"], result["kept"]) == (status, kept)
+        targets = {"11111AZ": tmp_path / "AZ" / "0.jsonl"}
+        log = tmp_path / "log.json"
+        result = download.download_provider_file(client, "https://x", log, targets)
+    assert (result["status"], result["kept"]) == (status, {"11111AZ": kept})
+
+
+def test_one_file_is_read_once_and_split_by_state(tmp_path):
+    httpx = pytest.importorskip("httpx")
+    requests = []
+    plans = [{"plan_id": p, "years": [2027]} for p in (PLAN, "33333TX0010001", "44444OH0010001")]
+    records = [
+        {"type": "FACILITY", "npi": HOSPITAL, "plans": plans},
+        {"type": "FACILITY", "npi": CLINIC, "plans": plans[:1]},
+    ]
+
+    def answer(request):
+        requests.append(request)
+        return httpx.Response(200, json=records)
+
+    targets = {"11111AZ": tmp_path / "AZ" / "0.jsonl", "33333TX": tmp_path / "TX" / "0.jsonl"}
+    log = tmp_path / "log.json"
+    with httpx.Client(transport=httpx.MockTransport(answer)) as client:
+        first = download.download_provider_file(client, "https://x", log, targets)
+        again = download.download_provider_file(client, "https://x", log, targets)
+        assert first == again
+        assert len(requests) == 1  # a finished file is not read again
+        assert first["kept"] == {"11111AZ": 2, "33333TX": 1}
+        texas = json.loads(targets["33333TX"].read_text())
+        assert [p["plan_id"] for p in texas["plans"]] == ["33333TX0010001"]
+        download.download_provider_file(client, "https://x", log, {"11111AZ": targets["11111AZ"]})
+        assert len(requests) == 2  # asking for other states reads it again
+
+
+def test_insurers_take_turns():
+    assert download.take_turns([1, 2, 3, 4], ["a", "a", "a", "b"]) == [1, 4, 2, 3]
 
 
 def test_a_cut_off_download_leaves_no_file(tmp_path):
@@ -258,7 +341,9 @@ def test_a_cut_off_download_leaves_no_file(tmp_path):
     transport = httpx.MockTransport(lambda request: httpx.Response(200, text='[{"a": 1}'))
     with httpx.Client(transport=transport) as client:
         target = tmp_path / "0000.jsonl"
-        result = download.download_provider_file(client, "https://x", target, "11111", state="AZ")
+        result = download.download_provider_file(
+            client, "https://x", tmp_path / "log.json", {"11111AZ": target}
+        )
     assert "ended early" in result["status"]
     assert not target.exists()
 
@@ -312,7 +397,7 @@ def test_registry_file_is_read_for_listed_facilities_only(tmp_path):
             ),
         )
         z.writestr("pl_pfile_1.csv", table(second, [HOSPITAL, "5 E ST", "85002"]))
-    download.extract_registry(archive, tmp_path, "AZ")
+    download.extract_registry(archive, {"AZ": tmp_path})
 
     lines = (tmp_path / "nppes.jsonl").read_text(encoding="utf-8").splitlines()
     saved = {r["npi"]: r for r in map(json.loads, lines)}
@@ -331,7 +416,17 @@ def test_registry_file_is_read_for_listed_facilities_only(tmp_path):
         ("5130 N Hwy 89", "5130 N US HIGHWAY 89", True),
         ("2692 S Avenue B", "2692 S AVE B", True),
         ("1114S Higley Rd", "1114 S. Higley Road", True),
+        ("N88W14275 Main St", "N88 W14275 MAIN STREET", True),
+        ("W2850 State Road 28", "W2850 STATE HWY 28", True),
+        ("7900NW 27th Ave", "7900 NW 27TH AVE", True),
+        ("9810 FM 1960 Bypass", "9810 FARM TO MARKET RD 1960", True),
+        ("2019 County Road 394", "2019 CR 394", True),
+        ("9500 NC Highway 94 N", "9500 HWY 94", True),
+        ("950 Saint Andrews St", "950 S ST ANDREWS ST", True),
+        ("1200 US 1", "1200 US HIGHWAY 1", True),
         ("5130 N Hwy 89", "5130 N Hwy 92", False),
+        ("9810 FM 1960", "9810 FM 2920", False),
+        ("N88W14275 Main St", "N87W14275 Main St", False),
         ("2692 S Avenue B", "2692 S Avenue C", False),
         ("100 Main St", "102 Main St", False),
         ("PO Box 441", "PO Box 441", False),

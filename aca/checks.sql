@@ -117,24 +117,41 @@ SELECT
 FROM checked;
 
 CREATE TABLE issuers AS
+WITH files AS (
+    SELECT
+        issuer_id,
+        min(status) FILTER (status <> 'ok' AND status NOT LIKE 'skipped%') AS problem
+    FROM source_files
+    GROUP BY issuer_id
+),
+listed AS (
+    SELECT
+        issuer_id,
+        count(DISTINCT plan_id) AS plans_with_facilities,
+        count(DISTINCT facility_id) AS facilities
+    FROM facility_plans
+    GROUP BY issuer_id
+)
 SELECT
     i.issuer_id,
     i.issuer_name,
     CASE
-        WHEN count(s.url) FILTER (s.status = 'ok') = 0 THEN 'Missing'
-        WHEN count(*) FILTER (s.status <> 'ok' AND s.status NOT LIKE 'skipped%') > 0 THEN 'Partial'
+        WHEN coalesce(l.facilities, 0) = 0 THEN 'Missing'
+        WHEN f.problem IS NOT NULL OR l.facilities < 50 THEN 'Partial'
         ELSE 'Loaded'
     END AS status,
-    min(s.status) FILTER (s.status <> 'ok' AND s.status NOT LIKE 'skipped%') AS problem,
+    CASE
+        WHEN f.problem IS NOT NULL THEN f.problem
+        WHEN l.facilities IS NULL THEN 'its files list no facilities for these plans'
+        WHEN l.facilities < 50 THEN 'lists very few facilities'
+    END AS problem,
     (SELECT count(*) FROM plans p WHERE p.issuer_id = i.issuer_id) AS plans,
-    (SELECT count(DISTINCT plan_id) FROM facility_plans f WHERE f.issuer_id = i.issuer_id)
-        AS plans_with_facilities,
-    (SELECT count(DISTINCT facility_id) FROM facility_plans f WHERE f.issuer_id = i.issuer_id)
-        AS facilities,
+    coalesce(l.plans_with_facilities, 0) AS plans_with_facilities,
+    coalesce(l.facilities, 0) AS facilities,
     i.index_url
-FROM read_csv(getvariable('raw') || '/issuers.csv', all_varchar = true) i
-LEFT JOIN source_files s USING (issuer_id)
-GROUP BY ALL;
+FROM read_csv(getvariable('raw') || '/issuers.csv', all_varchar = true, quote = '"', escape = '"') i
+LEFT JOIN files f USING (issuer_id)
+LEFT JOIN listed l USING (issuer_id);
 
 -- What was left out and why, so nothing disappears silently.
 CREATE TABLE quality_log AS
