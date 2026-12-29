@@ -670,6 +670,7 @@ providermap/
 │   └── organizations/        organization adapters (see ROADMAP.md)
 │       ├── base.py             OrganizationAdapter interface
 │       └── cms_hospitals/      first concrete adapter (CMS hospital dataset)
+├── aca/                     ACA marketplace facility database (separate, see aca/README.md)
 ├── dashboard/               Streamlit map dashboard (reads data/ only)
 │   ├── app.py
 │   ├── requirements.txt       what Streamlit Cloud installs

@@ -1,0 +1,345 @@
+"""ACA facility database: built offline from a few made-up records."""
+
+from __future__ import annotations
+
+import json
+import zipfile
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+duckdb = pytest.importorskip("duckdb")
+
+from aca import download  # noqa: E402
+from aca.run import build  # noqa: E402
+
+PLAN = "11111AZ0010001"
+HOSPITAL, CLINIC, PERSON, CLOSED = "1000000001", "1000000002", "1000000003", "1000000004"
+
+
+def listing(npi: str, address: str, **changes) -> dict:
+    record = {
+        "issuer_id": "11111",
+        "npi": npi,
+        "facility_name": f"Facility {npi}",
+        "facility_types": ["Any"],
+        "last_updated_on": "2026-12-01",
+        "addresses": [{"address": address, "city": "Phoenix", "state": "AZ", "zip": "85001"}],
+        "plans": [{"plan_id": PLAN, "tier": "PREFERRED", "years": [2027]}],
+    }
+    return record | changes
+
+
+def registry(npi: str, address: str, code: str, **changes) -> dict:
+    entry = {
+        "npi": npi,
+        "is_organization": True,
+        "is_active": True,
+        "name": "REGISTERED NAME",
+        "taxonomy_code": code,
+        "places": [{"address": address, "zip": "85001"}],
+    }
+    return entry | changes
+
+
+def build_database(tmp_path: Path, listings: list[dict], nppes: list[dict], **files):
+    raw = tmp_path / "raw"
+    (raw / "facilities" / "11111").mkdir(parents=True)
+    texts = {
+        "plans.csv": f"plan_id,issuer_id,issuer_name\n{PLAN},11111,Good Insurer\n"
+        "22222AZ0010001,22222,Blocked Insurer\n",
+        "issuers.csv": "issuer_id,issuer_name,index_url\n11111,Good Insurer,x\n22222,Blocked Insurer,y\n",
+        "source_files.csv": "issuer_id,url,status,records,kept\n11111,a,ok,5,5\n22222,y,http 403,,\n",
+        "official.csv": "category,ccn,npi,name,address,city,zip\n"
+        f"Hospital,030001,{HOSPITAL},BIG HOSPITAL,100 NORTH MAIN STREET,PHOENIX,85001\n"
+        "Dialysis,032500,,KIDNEY PLACE,7 E OAK AVE,PHOENIX,85001\n",
+        "nppes.jsonl": "\n".join(json.dumps(n) for n in nppes),
+        "facilities/11111/0000.jsonl": "\n".join(json.dumps(x) for x in listings),
+    }
+    for name, text in (texts | files).items():
+        (raw / name).write_text(text, encoding="utf-8")
+    database = tmp_path / "aca.duckdb"
+    build(raw, database, "AZ", 2027, date(2026, 12, 29))
+    return duckdb.connect(str(database), read_only=True)
+
+
+def ratings(con) -> dict[str, tuple[str, str]]:
+    rows = con.execute("SELECT npi, rating, rating_reason FROM facilities").fetchall()
+    return {npi: (rating, reason) for npi, rating, reason in rows}
+
+
+def test_ratings_follow_the_checks(tmp_path):
+    con = build_database(
+        tmp_path,
+        [
+            listing(HOSPITAL, "100 N. Main St, Suite 5"),
+            listing(CLINIC, "200 S Elm Rd"),
+            listing(PERSON, "300 Pine Rd"),
+            listing(CLOSED, "400 Fir Rd"),
+        ],
+        [
+            registry(HOSPITAL, "100 N MAIN ST", "282N00000X"),
+            registry(CLINIC, "200 SOUTH ELM ROAD", "261Q00000X"),
+            registry(PERSON, "300 PINE RD", "207Q00000X", is_organization=False),
+            {"npi": CLOSED, "places": []},
+        ],
+    )
+    assert ratings(con) == {
+        HOSPITAL: ("High", "Passed every check"),
+        CLINIC: ("Medium", "Address agrees, no official list for this type"),
+        PERSON: ("Low", "NPI is not an active organization"),
+        CLOSED: ("Low", "NPI is not an active organization"),
+    }
+
+
+def test_stale_and_wrong_address_lower_the_rating(tmp_path):
+    con = build_database(
+        tmp_path,
+        [
+            listing(HOSPITAL, "100 N Main St", last_updated_on="2026-01-01"),
+            listing(CLINIC, "999 Somewhere Else Rd"),
+        ],
+        [
+            registry(HOSPITAL, "100 N MAIN ST", "282N00000X"),
+            registry(CLINIC, "200 S ELM RD", "261Q00000X"),
+        ],
+    )
+    assert ratings(con)[HOSPITAL][0] == "Low"
+    assert ratings(con)[CLINIC] == ("Low", "Address unconfirmed")
+
+
+def test_dialysis_matches_the_official_list_by_address(tmp_path):
+    con = build_database(
+        tmp_path,
+        [listing(CLINIC, "7 East Oak Avenue")],
+        [registry(CLINIC, "7 E OAK AVE", "261QE0700X")],
+    )
+    assert ratings(con)[CLINIC][0] == "High"
+
+
+def test_a_neighbor_in_the_same_office_building_is_not_a_match(tmp_path):
+    con = build_database(
+        tmp_path,
+        [listing(CLINIC, "2929 N 44th St")],
+        [registry(CLINIC, "2929 N 44TH ST", "251E00000X")],
+        **{
+            "official.csv": "category,ccn,npi,name,address,city,zip\n"
+            f"Home health,037000,{PERSON},OTHER AGENCY,2929 N 44TH ST,PHOENIX,85001\n"
+        },
+    )
+    assert ratings(con)[CLINIC] == ("Medium", "Address agrees, not on the official list")
+
+
+def test_a_facility_listed_under_its_old_owner_is_flagged(tmp_path):
+    con = build_database(
+        tmp_path,
+        [listing(CLINIC, "100 N Main St")],
+        [registry(CLINIC, "100 N MAIN ST", "282N00000X")],
+    )
+    reason = "Medicare has a different NPI here, maybe a new owner"
+    assert ratings(con)[CLINIC] == ("Medium", reason)
+    current = con.execute("SELECT official_name_at_address FROM facilities").fetchone()
+    assert current == ("BIG HOSPITAL",)
+
+
+def test_spelling_variants_merge_and_nothing_disappears_silently(tmp_path):
+    con = build_database(
+        tmp_path,
+        [
+            listing(HOSPITAL, "100 N Main St"),
+            listing(HOSPITAL, "100 North Main Street, Ste 2"),
+            listing(CLINIC, "1 A St", plans=[{"plan_id": PLAN, "tier": "X", "years": [2026]}]),
+            listing(CLINIC, "2 B St", plans=[{"plan_id": "11111AZ9990001", "years": [2027]}]),
+            listing(CLINIC, "3 C St", addresses=[{"address": "3 C St", "state": "NV"}]),
+        ],
+        [registry(HOSPITAL, "100 N MAIN ST", "282N00000X")],
+    )
+    assert con.execute("SELECT count(*) FROM facilities").fetchone() == (1,)
+    left_out = con.execute(
+        "SELECT detail FROM quality_log WHERE step = 'Listing left out' ORDER BY 1"
+    ).fetchall()
+    assert [r[0] for r in left_out] == [
+        "Address in another state",
+        "Listed for another plan year",
+        "Plan not on the CMS medical plan list",
+    ]
+    merged = "SELECT row_count FROM quality_log WHERE step = 'Repeated listing merged'"
+    assert con.execute(merged).fetchone() == (1,)
+
+
+def test_a_blocked_insurer_is_shown_as_missing(tmp_path):
+    con = build_database(
+        tmp_path,
+        [listing(HOSPITAL, "100 N Main St")],
+        [registry(HOSPITAL, "100 N MAIN ST", "282N00000X")],
+    )
+    rows = con.execute("SELECT issuer_id, status, problem, facilities FROM issuers ORDER BY 1")
+    assert rows.fetchall() == [
+        ("11111", "Loaded", None, 1),
+        ("22222", "Missing", "http 403", 0),
+    ]
+
+
+def test_a_failed_build_keeps_the_old_database(tmp_path):
+    build_database(
+        tmp_path,
+        [listing(HOSPITAL, "100 N Main St")],
+        [registry(HOSPITAL, "100 N MAIN ST", "282N00000X")],
+    ).close()
+    before = (tmp_path / "aca.duckdb").read_bytes()
+    (tmp_path / "raw" / "nppes.jsonl").write_text(json.dumps({"npi": "1"}))
+    with pytest.raises(RuntimeError, match="never looked up"):
+        build(tmp_path / "raw", tmp_path / "aca.duckdb", "AZ", 2027, date(2026, 12, 29))
+    assert (tmp_path / "aca.duckdb").read_bytes() == before
+
+
+@pytest.mark.parametrize("size", [1, 7, 1000])
+def test_records_survive_any_chunk_size(size):
+    records = [{"npi": "1", "name": "A, ] } \u00e9"}, {"plans": [{"plan_id": "x"}]}, {}]
+    text = "\ufeff " + json.dumps(records, indent=1)
+    chunks = [text[i : i + size] for i in range(0, len(text), size)]
+    assert list(download.iter_records(chunks)) == records
+
+
+@pytest.mark.parametrize("text", ['[{"a": 1}, {"b"', '[{"a": 1}', '{"error": "no"}', "<html>", ""])
+def test_a_cut_off_file_is_an_error(text):
+    with pytest.raises(ValueError):
+        list(download.iter_records([text]))
+
+
+def test_only_this_states_facilities_are_kept():
+    plan = {"plan_id": PLAN, "network_tier": "T", "years": [2027]}
+    other = {"plan_id": "11111TX0010001", "years": [2027]}
+    facility = {"type": "Facility", "npi": 1000000001, "plans": [plan, other]}
+    kept = download.facility_for_state(facility, "11111", "AZ")
+    assert kept is not None
+    assert kept["npi"] == HOSPITAL
+    assert [p["plan_id"] for p in kept["plans"]] == [PLAN]
+    assert download.facility_for_state(facility | {"type": "INDIVIDUAL"}, "11111", "AZ") is None
+    assert download.facility_for_state(facility | {"plans": [other]}, "11111", "AZ") is None
+
+
+def test_latest_release_is_used():
+    def release(day):
+        return {
+            "title": f"Hospital Enrollments : {day}",
+            "distribution": [{"downloadURL": f"https://x/{day}.csv"}, {"format": "API"}],
+        }
+
+    catalog = [release("2026-08-01"), release("2026-11-01"), release("2025-12-01")]
+    url = download.latest_enrollment_url(catalog, "Hospital Enrollments")
+    assert url == "https://x/2026-11-01.csv"
+
+
+@pytest.mark.parametrize(
+    ("states", "status", "kept"),
+    [(["TX"], "skipped, only lists TX", 0), (["TX", "AZ"], "ok", 750), (["AZ"], "ok", 1500)],
+)
+def test_other_states_files_are_left_early_but_mixed_files_are_read(tmp_path, states, status, kept):
+    httpx = pytest.importorskip("httpx")
+    records = [
+        {
+            "type": "FACILITY",
+            "npi": str(i),
+            "plans": [{"plan_id": f"11111{states[i % len(states)]}0010001", "years": [2027]}],
+        }
+        for i in range(1500)
+    ]
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=records))
+    with httpx.Client(transport=transport) as client:
+        target = tmp_path / "0000.jsonl"
+        result = download.download_provider_file(client, "https://x", target, "11111", state="AZ")
+    assert (result["status"], result["kept"]) == (status, kept)
+
+
+def test_a_cut_off_download_leaves_no_file(tmp_path):
+    httpx = pytest.importorskip("httpx")
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text='[{"a": 1}'))
+    with httpx.Client(transport=transport) as client:
+        target = tmp_path / "0000.jsonl"
+        result = download.download_provider_file(client, "https://x", target, "11111", state="AZ")
+    assert "ended early" in result["status"]
+    assert not target.exists()
+
+
+def test_registry_file_is_read_for_listed_facilities_only(tmp_path):
+    (tmp_path / "facilities").mkdir()
+    listings = [listing(HOSPITAL, "1 A St"), listing(CLOSED, "2 B St"), listing(CLINIC, "3 C St")]
+    text = "\n".join(json.dumps(x) for x in listings)
+    (tmp_path / "facilities" / "0.jsonl").write_text(text, encoding="utf-8")
+
+    columns = [
+        "NPI",
+        "Entity Type Code",
+        "Provider Organization Name (Legal Business Name)",
+        "Provider First Line Business Practice Location Address",
+        "Provider Business Practice Location Address Postal Code",
+        "Healthcare Provider Taxonomy Code_1",
+        "Healthcare Provider Primary Taxonomy Switch_1",
+        "Healthcare Provider Taxonomy Code_2",
+        "Healthcare Provider Primary Taxonomy Switch_2",
+    ]
+    second = [
+        "NPI",
+        "Provider Secondary Practice Location Address- Address Line 1",
+        "Provider Secondary Practice Location Address - Postal Code",
+    ]
+
+    def table(*rows):
+        return "\n".join(",".join(f'"{v}"' for v in row) for row in rows) + "\n"
+
+    archive = tmp_path / "nppes.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("npidata_pfile_1_fileheader.csv", table(columns))
+        z.writestr(
+            "npidata_pfile_1.csv",
+            table(
+                columns,
+                [
+                    HOSPITAL,
+                    "2",
+                    "BIG, HOSPITAL",
+                    "1 A ST",
+                    "850011234",
+                    "X",
+                    "N",
+                    "282N00000X",
+                    "Y",
+                ],
+                [CLOSED, "", "", "", "", "", "", "", ""],
+                [PERSON, "1", "", "9 Z ST", "85001", "207Q00000X", "Y", "", ""],
+            ),
+        )
+        z.writestr("pl_pfile_1.csv", table(second, [HOSPITAL, "5 E ST", "85002"]))
+    download.extract_registry(archive, tmp_path, "AZ")
+
+    lines = (tmp_path / "nppes.jsonl").read_text(encoding="utf-8").splitlines()
+    saved = {r["npi"]: r for r in map(json.loads, lines)}
+    assert set(saved) == {HOSPITAL, CLOSED, CLINIC}
+    assert saved[HOSPITAL]["taxonomy_code"] == "282N00000X"
+    assert saved[HOSPITAL]["name"] == "BIG, HOSPITAL"
+    assert [p["zip"] for p in saved[HOSPITAL]["places"]] == ["85001", "85002"]
+    assert saved[CLOSED]["is_active"] is False
+    assert "is_active" not in saved[CLINIC]
+
+
+@pytest.mark.parametrize(
+    ("one", "other", "same"),
+    [
+        ("908-A W Chandler Blvd", "908 W CHANDLER BLVD # B", True),
+        ("5130 N Hwy 89", "5130 N US HIGHWAY 89", True),
+        ("2692 S Avenue B", "2692 S AVE B", True),
+        ("1114S Higley Rd", "1114 S. Higley Road", True),
+        ("5130 N Hwy 89", "5130 N Hwy 92", False),
+        ("2692 S Avenue B", "2692 S Avenue C", False),
+        ("100 Main St", "102 Main St", False),
+        ("PO Box 441", "PO Box 441", False),
+    ],
+)
+def test_street_spellings(tmp_path, one, other, same):
+    con = duckdb.connect()
+    script = (Path(download.__file__).parent / "build.sql").read_text(encoding="utf-8")
+    con.execute(script[: script.index("CREATE TABLE plans")])
+    query = "SELECT coalesce(address_key(?, '85001') = address_key(?, '85001'), false)"
+    assert con.execute(query, [one, other]).fetchone() == (same,)
