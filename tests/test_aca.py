@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import io
 import json
 import zipfile
 from datetime import date
@@ -12,7 +13,7 @@ import pytest
 
 duckdb = pytest.importorskip("duckdb")
 
-from aca import download, price_files  # noqa: E402
+from aca import download, price_files, state_exchanges  # noqa: E402
 from aca.run import build, combine  # noqa: E402
 
 PLAN = "11111AZ0010001"
@@ -45,7 +46,9 @@ def registry(npi: str, address: str, code: str, **changes) -> dict:
     return entry | changes
 
 
-def build_database(tmp_path: Path, listings: list[dict], nppes: list[dict], **files):
+def build_database(
+    tmp_path: Path, listings: list[dict], nppes: list[dict], state: str = "AZ", **files
+):
     raw = tmp_path / "raw"
     (raw / "facilities" / "11111").mkdir(parents=True)
     texts = {
@@ -65,7 +68,7 @@ def build_database(tmp_path: Path, listings: list[dict], nppes: list[dict], **fi
     for name, text in (texts | files).items():
         (raw / name).write_text(text, encoding="utf-8")
     database = tmp_path / "aca.duckdb"
-    build(raw, database, "AZ", 2027, date(2026, 12, 29))
+    build(raw, database, state, 2027, date(2026, 12, 29))
     return duckdb.connect(str(database), read_only=True)
 
 
@@ -554,3 +557,138 @@ def test_price_file_is_read_up_to_the_prices(size):
 def test_an_unfinished_price_file_is_an_error(text):
     with pytest.raises(ValueError):
         price_files.read_providers([text])
+
+
+def zipped(text: bytes) -> bytes:
+    body = io.BytesIO()
+    with zipfile.ZipFile(body, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("rates.json", text)
+    return body.getvalue()
+
+
+@pytest.mark.parametrize("pack", [bytes, gzip.compress, zipped])
+@pytest.mark.parametrize("size", [7, 5_000_000])
+def test_price_files_are_unpacked_whatever_the_format(pack, size):
+    text = b'{"x": "' + b"y" * 5000 + b'"}'
+    body = pack(text)
+    chunks = (body[i : i + size] for i in range(0, len(body), size))
+    assert b"".join(price_files.unpack(chunks)) == text
+
+
+def test_a_very_long_provider_list_is_kept_whole():
+    npis = [str(1_000_000_000 + n) for n in range(30_000)]
+    text = f'{{"provider_references":[{{"npi":[{",".join(npis)}]}}],"in_network":['.encode()
+    chunks = [text[i : i + 1000] for i in range(0, len(text), 1000)]
+    assert price_files.read_providers(chunks)[0] == set(npis)
+
+
+@pytest.mark.parametrize("size", [1, 40, 10_000])
+def test_only_individual_plans_are_kept_from_a_huge_index(size):
+    def group(plan: str, market: str) -> dict:
+        plans = [{"plan_id": plan, "plan_market_type": market}]
+        return {"reporting_plans": plans, "in_network_files": [{"location": f"{plan}.json"}]}
+
+    groups = [group("1", "group"), group("2", "individual"), group("3", "individual")]
+    text = json.dumps({"version": "2", "reporting_structure": groups}, separators=(",", ":"))
+    chunks = [text.encode()[i : i + size] for i in range(0, len(text), size)]
+    assert [json.loads(g) for g in price_files.index_groups(chunks)] == groups[1:]
+    with pytest.raises(ValueError):
+        list(price_files.index_groups([text.encode()[:-20]]))
+
+
+def test_a_directory_left_from_an_old_year_counts_as_blocked(tmp_path):
+    (tmp_path / "plans.csv").write_text("plan_id,issuer_id\na,11111\nb,22222\n", encoding="utf-8")
+    for issuer, year in (("11111", 2027), ("22222", 2023)):
+        folder = tmp_path / "facilities" / issuer
+        folder.mkdir(parents=True)
+        plans = [{"plan_id": "x", "years": [year]}]
+        (folder / "0.jsonl").write_text(json.dumps({"plans": plans}), encoding="utf-8")
+    blocked = price_files.blocked_plans(tmp_path, {2026, 2027})
+    assert [plan["issuer_id"] for plan in blocked] == ["22222"]
+
+
+def test_last_years_listings_count_only_where_the_plan_list_is_last_years(tmp_path):
+    def years(state: str) -> list:
+        plan = PLAN.replace("AZ", state)
+        where = [{"address": "5 Elm St", "city": "Denver", "state": state, "zip": "80201"}]
+        con = build_database(
+            tmp_path / state,
+            [
+                listing(n, "", addresses=where, plans=[{"plan_id": plan, "years": y}])
+                for n, y in ((CLINIC, [2026, 2027]), (HOSPITAL, [2026]), (PERSON, [2025]))
+            ],
+            [registry(n, "5 ELM ST", "261Q00000X") for n in (CLINIC, HOSPITAL, PERSON)],
+            state=state,
+            **{"plans.csv": f"plan_id,issuer_id,issuer_name\n{plan},11111,Good Insurer\n"},
+        )
+        return con.execute(
+            "SELECT npi, plan_year FROM facility_plans JOIN facilities USING (facility_id) ORDER BY 1"
+        ).fetchall()
+
+    assert years("CO") == [(HOSPITAL, 2026), (CLINIC, 2027)]
+    assert years("AZ") == [(CLINIC, 2027)]
+
+
+def test_every_state_insurer_is_named_once():
+    insurers = state_exchanges.insurers()
+    assert len({i["issuer_id"] for i in insurers}) == len(insurers)
+    assert {i["state"] for i in insurers} == set(state_exchanges.PUF_NAMES)
+    assert all(i["issuer_name"] for i in insurers)
+
+
+@pytest.mark.parametrize("size", [3, 90, 10_000])
+def test_only_the_marketplace_network_is_read_from_a_shared_file(size):
+    entries = [
+        {"provider_group_id": 1, "network_name": ["PPO"], "provider_groups": [{"npi": [int(FAR)]}]},
+        {
+            "provider_group_id": 2,
+            "network_name": ["PPO", "PATHWAY X"],
+            "provider_groups": [{"npi": [int(CLINIC)]}, {"npi": [int(HOSPITAL)]}],
+        },
+    ]
+    text = json.dumps({"provider_references": entries, "in_network": []}).encode()
+    chunks = [text[i : i + size] for i in range(0, len(text), size)]
+    found, _ = price_files.read_networks(chunks, {"PATHWAY X"})
+    assert found == {"PATHWAY X": {CLINIC, HOSPITAL}}
+    with pytest.raises(ValueError):
+        price_files.read_networks(chunks, {"PATHWAY"})
+
+
+def test_rented_travel_networks_are_ignored():
+    own, travel = (
+        "https://x/own_in-network-rates.json",
+        "https://y/2026-12_131_17B0_rates.json.gz?k=1",
+    )
+    plans = [{"plan_id": PLAN, "plan_market_type": "individual"}]
+    group = {
+        "reporting_plans": plans,
+        "in_network_files": [{"location": own}, {"location": travel}],
+    }
+    assert price_files.network_files({"reporting_structure": [group]}) == {PLAN: {own}}
+
+
+def test_an_address_without_letters_or_digits_is_left_out(tmp_path):
+    nppes = [
+        registry(HOSPITAL, "100 N MAIN ST", "282N00000X"),
+        registry(CLINIC, "2 ELM ST", "261Q00000X"),
+    ]
+    con = build_database(
+        tmp_path, [listing(HOSPITAL, "100 N Main St"), listing(CLINIC, ".")], nppes
+    )
+    assert list(ratings(con)) == [HOSPITAL]
+    left_out = "SELECT detail FROM quality_log WHERE step = 'Listing left out'"
+    assert ("No street address",) in con.execute(left_out).fetchall()
+
+
+@pytest.mark.parametrize(
+    "file, issuer, network, wanted",
+    [
+        ("NV_CNGAMED0000", "60156", "NVN001", "NV HMO PATHWAY X GK ON-EXCH"),
+        ("NV_CNGAMED0000", "60156", "NVN003", None),  # not known which providers, so not used
+        ("nw_rates", "23371", "WAN001", "KPNW NETWORK"),
+        ("ga_rates", "89942", "GAN003", ""),
+    ],
+)
+def test_which_network_is_read(file, issuer, network, wanted):
+    plan = {"issuer_id": issuer, "network_id": network}
+    assert price_files.network_name(f"https://x/{file}.json.gz?sig=1", plan) == wanted

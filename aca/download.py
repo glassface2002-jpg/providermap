@@ -22,6 +22,8 @@ from typing import IO, Any
 import httpx
 import openpyxl
 
+from . import state_exchanges
+
 PUF_URL = "https://download.cms.gov/marketplace-puf/{year}/{name}.zip"
 CMS_CATALOG_URL = "https://data.cms.gov/data.json"
 CMS_DATASET_URL = (
@@ -148,14 +150,46 @@ def facility_for_state(record: dict[str, Any], issuer: str, state: str) -> dict[
 # ---------------------------------------------------------------- plans and insurers
 
 
-def download_plans(client: httpx.Client, folders: dict[str, Path], year: int) -> None:
-    """CMS's own list of plans and of each insurer's directory link."""
+def federal_plans(client: httpx.Client, year: int) -> tuple[list[dict[str, str]], dict[str, str]]:
+    """CMS's own list of HealthCare.gov plans and of each insurer's directory link."""
     body = client.get(PUF_URL.format(year=year, name="plan-attributes-puf")).raise_for_status()
     with zipfile.ZipFile(io.BytesIO(body.content)) as archive:
         name = next(n for n in archive.namelist() if n.lower().endswith(".csv"))
-        text = archive.read(name).decode("utf-8-sig", "replace")
+        rows = state_exchanges.read_csv(archive.read(name))
+
+    body = client.get(PUF_URL.format(year=year, name="machine-readable-url-puf")).raise_for_status()
+    with zipfile.ZipFile(io.BytesIO(body.content)) as archive:
+        name = next(n for n in archive.namelist() if n.lower().endswith(".xlsx"))
+        book = openpyxl.load_workbook(io.BytesIO(archive.read(name)), read_only=True)
+    links = {}  # an insurer ID belongs to one state, so the ID alone is enough
+    for sheet in book.worksheets:
+        for cells in sheet.iter_rows(values_only=True):
+            values = [str(v).strip() for v in cells if v is not None]
+            url = next((v for v in values if v.lower().startswith("http")), None)
+            issuer = next((v for v in values if re.fullmatch(r"\d{5}", v)), None)
+            if url and issuer:
+                links[issuer] = url
+    return rows, links
+
+
+def download_plans(client: httpx.Client, folders: dict[str, Path], year: int, shared: Path) -> None:
+    """The medical plans on each state's marketplace, and each insurer's directory link."""
+    rows: list[dict[str, str]] = []
+    links = {i["issuer_id"]: i["index_url"] for i in state_exchanges.insurers()}
+    if not folders.keys() <= set(state_exchanges.STATES):
+        found, found_links = federal_plans(client, year)
+        rows += found
+        links |= found_links
+    if "GA" in folders:
+        found, found_links = state_exchanges.georgia(client, year)
+        rows += found
+        links |= found_links
+    for state in folders.keys() & state_exchanges.PUF_NAMES.keys():
+        list_year = state_exchanges.plan_list_year(state, year)
+        rows += state_exchanges.cms_state_plans(client, state, list_year, shared / "plan_lists")
+
     plans: dict[str, dict[str, dict[str, str]]] = {}
-    for row in csv.DictReader(io.StringIO(text)):
+    for row in rows:
         if (
             row["MarketCoverage"] == "Individual"
             and row["DentalOnlyPlan"] == "No"
@@ -171,25 +205,12 @@ def download_plans(client: httpx.Client, folders: dict[str, Path], year: int) ->
                 "network_id": row["NetworkId"],
             }
 
-    body = client.get(PUF_URL.format(year=year, name="machine-readable-url-puf")).raise_for_status()
-    with zipfile.ZipFile(io.BytesIO(body.content)) as archive:
-        name = next(n for n in archive.namelist() if n.lower().endswith(".xlsx"))
-        book = openpyxl.load_workbook(io.BytesIO(archive.read(name)), read_only=True)
-    links = {}  # an insurer ID belongs to one state, so the ID alone is enough
-    for sheet in book.worksheets:
-        for cells in sheet.iter_rows(values_only=True):
-            values = [str(v).strip() for v in cells if v is not None]
-            url = next((v for v in values if v.lower().startswith("http")), None)
-            issuer = next((v for v in values if re.fullmatch(r"\d{5}", v)), None)
-            if url and issuer:
-                links[issuer] = url
-
     for state, raw in folders.items():
         if state not in plans:
-            raise RuntimeError(f"CMS lists no {year} medical plans for {state}")
-        rows = list(plans[state].values())
-        write_csv(raw / "plans.csv", rows, list(rows[0]))
-        issuers = {p["issuer_id"]: p["issuer_name"] for p in rows}
+            raise RuntimeError(f"There are no {year} medical plans for {state}")
+        listed = list(plans[state].values())
+        write_csv(raw / "plans.csv", listed, list(listed[0]))
+        issuers = {p["issuer_id"]: p["issuer_name"] for p in listed}
         write_csv(
             raw / "issuers.csv",
             [
@@ -267,7 +288,7 @@ def read_index(client: httpx.Client, index_url: str) -> tuple[list[str], str]:
     """The provider files an insurer's index page points to, or what went wrong."""
     try:
         if not index_url:
-            raise ValueError("no link in the CMS list")
+            return [], "no directory link found"
         response = client.get(index_url).raise_for_status()
         urls = json.loads(response.content.decode("utf-8-sig"))["provider_urls"]
         return list(dict.fromkeys(u.strip() for u in urls)), "ok"
@@ -290,7 +311,7 @@ def take_turns(jobs: list[Any], owners: list[str]) -> list[Any]:
 
 
 def download_facilities(
-    client: httpx.Client, folders: dict[str, Path], progress: Path, workers: int = 10
+    client: httpx.Client, folders: dict[str, Path], progress: Path, workers: int = 5
 ) -> None:
     """Read every insurer file once. ``progress`` holds one small log per finished file."""
     progress.mkdir(parents=True, exist_ok=True)
@@ -557,7 +578,7 @@ def extract_registry(archive_path: Path, folders: dict[str, Path]) -> None:
     Price files list NPIs without an address, so theirs comes from here. Only organizations
     registered in the state are kept.
     """
-    with ProcessPoolExecutor(min(8, len(folders))) as processes:
+    with ProcessPoolExecutor(min(4, len(folders))) as processes:
         listed = dict(
             zip(folders, processes.map(listed_npis, folders.values(), folders), strict=True)
         )

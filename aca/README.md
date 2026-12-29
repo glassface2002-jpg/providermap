@@ -7,24 +7,26 @@ separate from the provider database: nothing here reads or writes `providermap.d
 ```bash
 pip install -e ".[aca]"
 python -m aca.run AZ 2027                # one state: download, build, report
-python -m aca.run ALL 2027               # every state on HealthCare.gov
+python -m aca.run ALL 2027               # all 41 states and DC
 python -m aca.run ALL 2027 --step checks # refresh the official lists, price files and registry only
 python -m aca.run ALL 2027 --step build  # rebuild from the files already downloaded
 ```
 
 The results are `database/aca/aca_az_2027.duckdb` and so on, and `aca_all_2027.duckdb` (not in
-git). All 29 states read about 75 GB, which takes about an hour, and building them takes about
-5 minutes. If a download stops, run it again and it continues where it left off. If one file
+git). All 42 read well over 75 GB, so leave it running. It only uses part of the processor. If a download stops, run it again and it continues where it left off. If one file
 failed, the insurer shows as `Partial`: run that state again.
 
 ## How it works
 
 1. **Plans:** CMS's plan file says which medical plans are sold on the state's marketplace.
-2. **Listings:** CMS's link file leads to each insurer's directory. Many insurers share one file
+   Georgia publishes its own. `state_exchanges.py` handles the states not on HealthCare.gov.
+2. **Listings:** CMS's link file leads to each insurer's directory. For the state-run marketplaces
+   there is no such file, so the links are in `state_exchange_insurers.csv`. Many insurers share one file
    between states, so each file is read once and split by state. Only facility records for
    those plans are kept.
 3. **Price files:** when an insurer's directory cannot be downloaded, its public price files show
-   which NPIs have a contract. This covers UnitedHealthcare and Blue Cross NC.
+   which NPIs have a contract. This covers UnitedHealthcare, Blue Cross NC, Kaiser, Cigna in
+   Colorado, Harvard Pilgrim, Moda, Sentara, UPMC, and Anthem in Colorado, Nevada and Virginia.
 4. **Checks:** every facility is compared with the national NPI registry and with government lists
    of hospitals, nursing homes, pharmacies, medical suppliers, labs, health centers and more.
 
@@ -67,10 +69,19 @@ That can be an old owner the insurer never updated, or a second NPI for the same
 - It shows what insurers publish. Being listed does not prove a facility accepts a plan today.
 - `category` follows the NPI. A clinic that bills under a hospital's NPI shows as Hospital, so do
   not read the Hospital count as a number of hospitals.
-- It covers the 29 states on HealthCare.gov. The other states and DC run their own marketplaces.
+- It covers the 29 states on HealthCare.gov, plus CO, DC, GA, ID, IL, KY, MD, ME, NJ, NV, PA, VA
+  and WA. Not included: CA, CT, MA, MN, NM, NY, OR, RI and VT.
+- CMS has not published 2027 plan lists for state-run marketplaces. Except for Georgia, the 13 use
+  the 2026 list, so plans new in 2027 are left out. `facility_plans.plan_year` says which year the
+  insurer listed the facility for.
+- The 13 have bigger gaps than the 29. Large insurers with no usable source include Blue Cross of
+  Idaho, Horizon (NJ), Health Plan of Nevada, Geisinger and Capital Blue Cross (PA), Premera and
+  Regence (WA).
 - Price files show a contract, not a location, and describe the 2026 network. The address comes from
   the NPI registry. A facility found only there is Medium if an official list has it, otherwise
   Low, never High. `in_directory` and `facility_plans.source` tell them apart.
+- Anthem and Kaiser Northwest mix employer networks into one price file. Only providers tagged with
+  the plan's own network are kept (`NETWORKS` in `price_files.py`).
 - UnitedHealthcare labels its price files by product, so all of a product's plans get the same
   facilities. Part of Blue Cross NC's plans have no usable price file.
 - Wellmark (Iowa and South Dakota), MercyCare (Wisconsin) and one UnitedHealthcare company in

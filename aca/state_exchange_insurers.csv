@@ -1,0 +1,86 @@
+state,issuer_id,issuer_name,index_url
+CO,21032,Kaiser Permanente,
+CO,49375,Cigna Healthcare,
+CO,55584,Select Health,https://ebu.intermountainhealthcare.org/shprovider/index.json
+CO,66699,Denver Health Medical Plan (Elevate),
+CO,76680,Anthem Blue Cross and Blue Shield,
+CO,97879,Rocky Mountain Health Plans (UnitedHealthcare),
+DC,78079,CareFirst BlueCross BlueShield,https://member.carefirst.com/carefirst-resources/machine-readable/Index.json
+DC,86052,CareFirst BlueChoice,https://member.carefirst.com/carefirst-resources/machine-readable/Index.json
+DC,94506,Kaiser Permanente,
+ID,26002,Select Health,https://ebu.intermountainhealthcare.org/shprovider/index.json
+ID,38128,Mountain Health CO-OP,
+ID,44648,Regence BlueShield of Idaho,https://cms-machine-readable.cambiahealth.com/index.json
+ID,60597,PacificSource Health Plans,https://enroll.pacificsource.com/MRF/ID/cms-data-index.json
+ID,61589,Blue Cross of Idaho,
+ID,80588,Moda Health,
+ID,91278,Molina Healthcare,https://www.molinahealthcare.com/cms/json/index.json
+ID,92170,St. Luke's Health Plan,
+IL,11574,Oscar,https://d3ul0st9g52g6o.cloudfront.net/ffm/cms-data-index.json
+IL,27833,Ambetter,https://api.centene.com/ambetter/reference/IL/cms-data-index.json
+IL,32355,Molina Healthcare,https://www.molinahealthcare.com/cms/json/index.json
+IL,36096,Blue Cross and Blue Shield of Illinois,https://www.bcbsil.com/aca-json/il/index_il.json
+IL,42529,UnitedHealthcare,
+IL,53882,Cigna Healthcare,https://www.cigna.com/sites/json/cms-data-index.json
+IL,54322,MercyCare Health Plans,
+KY,36239,Anthem Blue Cross and Blue Shield,https://www22.elevancehealth.com/cms-data-index-json/Elevance-Health-Data-Index-KY.json
+KY,72001,Ambetter,https://api.centene.com/ambetter/reference/KY/cms-data-index.json
+KY,73891,Passport by Molina Healthcare,https://www.molinahealthcare.com/cms/json/index.json
+MD,28137,CareFirst BlueChoice,https://member.carefirst.com/carefirst-resources/machine-readable/Index.json
+MD,45532,CareFirst BlueCross BlueShield,https://member.carefirst.com/carefirst-resources/machine-readable/Index.json
+MD,72375,UnitedHealthcare,
+MD,72545,Wellpoint,
+MD,90296,Kaiser Permanente,https://healthy.kaiserpermanente.org/content/dam/kporg/data/md/cms-data-index.json
+MD,94084,CareFirst BlueCross BlueShield,https://member.carefirst.com/carefirst-resources/machine-readable/Index.json
+ME,33653,Community Health Options,https://www.healthoptions.org/machinereadable/index.json
+ME,48396,Anthem Blue Cross and Blue Shield,https://www22.anthem.com/cms-data-index.json/Anthem_Data_Index.json
+ME,54879,Mending Health,
+ME,96667,Harvard Pilgrim Health Care,
+NJ,17970,Ambetter,https://api.centene.com/ambetter/reference/NJ/cms-data-index.json
+NJ,23818,Oscar,https://d3ul0st9g52g6o.cloudfront.net/ffm/cms-data-index.json
+NJ,37777,UnitedHealthcare,
+NJ,91661,Horizon Blue Cross Blue Shield of New Jersey,
+NJ,91762,AmeriHealth New Jersey,https://www.amerihealthnj.com/Resources/cms-data/ahnj-ic/index.json
+NV,11765,Anthem Blue Cross and Blue Shield,
+NV,35107,CareSource,https://www.caresource.com/vendor/nv/cms-data-index.json
+NV,41094,Hometown Health,
+NV,43314,Imperial Health Plan,
+NV,45142,Ambetter,https://api.centene.com/ambetter/reference/cms-data-index.json
+NV,60156,Anthem Blue Cross and Blue Shield,
+NV,79363,Molina Healthcare,https://www.molinahealthcare.com/cms/json/index.json
+NV,84445,Select Health,https://ebu.intermountainhealthcare.org/shprovider/index.json
+NV,95865,Health Plan of Nevada (UnitedHealthcare),
+PA,15983,Ambetter,https://api.centene.com/ambetter/reference/PA/cms-data-index.json
+PA,16322,UPMC Health Plan,
+PA,19702,Jefferson Health Plans,
+PA,22444,Geisinger Health Plan,https://cdn.thehealthplan.com/content/CMS/index.json
+PA,31609,Independence Blue Cross (Personal Choice),https://www.ibx.com/scripts/custom/cms-data/ibc-qcc/index.json
+PA,33709,Highmark Blue Cross Blue Shield,https://www.pfpdata.com/cms-data/33709-hmk/33709-index.json
+PA,33871,Independence Blue Cross (Keystone),https://www.ibx.com/scripts/custom/cms-data/ibc-khpe/index.json
+PA,45127,Capital Blue Cross,
+PA,52899,UPMC Health Plan,
+PA,75729,Geisinger Health Plan,https://cdn.thehealthplan.com/content/CMS/index.json
+PA,79279,Highmark Blue Cross Blue Shield,https://www.pfpdata.com/cms-data/79279-hca/79279-index.json
+PA,79962,Highmark Blue Cross Blue Shield,https://www.pfpdata.com/cms-data/79962-hbg/79962-index.json
+PA,93909,Jefferson Health Plans,
+PA,98517,Oscar,https://d3ul0st9g52g6o.cloudfront.net/ffm/cms-data-index.json
+VA,10207,CareFirst BlueChoice,https://member.carefirst.com/carefirst-resources/machine-readable/Index.json
+VA,20507,Sentara Health Plans,
+VA,24251,UnitedHealthcare,
+VA,25922,Oscar,https://d3ul0st9g52g6o.cloudfront.net/ffm/cms-data-index.json
+VA,40308,CareFirst BlueCross BlueShield,https://member.carefirst.com/carefirst-resources/machine-readable/Index.json
+VA,41921,Cigna Healthcare,https://www.cigna.com/sites/json/cms-data-index.json
+VA,88380,Anthem HealthKeepers,https://www22.anthem.com/cms-data-index.json/Anthem_Data_Index.json
+VA,95185,Kaiser Permanente,https://healthy.kaiserpermanente.org/content/dam/kporg/data/va/cms-data-index.json
+WA,12435,Wellpoint,
+WA,18581,Community Health Plan of Washington,
+WA,23371,Kaiser Permanente (Northwest),
+WA,38498,LifeWise Health Plan of Washington,
+WA,49831,Premera Blue Cross,
+WA,53732,BridgeSpan Health,https://cms-machine-readable.cambiahealth.com/index.json
+WA,61836,Ambetter,https://api.centene.com/ambetter/reference/cms-data-index.json
+WA,62650,UnitedHealthcare,
+WA,71281,Regence BlueShield,https://cms-machine-readable.cambiahealth.com/index.json
+WA,80473,Kaiser Permanente (Washington),
+WA,84481,Molina Healthcare,https://www.molinahealthcare.com/cms/json/index.json
+WA,87718,Regence BlueCross BlueShield of Oregon,https://cms-machine-readable.cambiahealth.com/index.json

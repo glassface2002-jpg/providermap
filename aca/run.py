@@ -2,7 +2,7 @@
 
     python -m aca.run AZ 2027               # download, build and report
     python -m aca.run TX FL 2027            # several states, each insurer file is read once
-    python -m aca.run ALL 2027              # every state on HealthCare.gov
+    python -m aca.run ALL 2027              # every state we have a source for
     python -m aca.run ALL 2027 --step build # rebuild from files already downloaded
 """
 
@@ -16,15 +16,16 @@ from pathlib import Path
 
 import duckdb
 
-from . import download, price_files
+from . import download, price_files, state_exchanges
 
 HERE = Path(__file__).parent
 DATA = HERE.parent / "database" / "aca"
 
-# The states whose 2027 marketplace runs on HealthCare.gov. The others run their own.
-STATES = (
+# The states whose 2027 marketplace runs on HealthCare.gov.
+HEALTHCARE_GOV = (
     "AK AL AR AZ DE FL HI IA IN KS LA MI MO MS MT NC ND NE NH OH OK SC SD TN TX UT WI WV WY"
 ).split()
+STATES = sorted(HEALTHCARE_GOV + state_exchanges.STATES)
 
 # Each of these must find nothing, or the build stops and the old database stays.
 MUST_BE_EMPTY = {
@@ -42,9 +43,13 @@ def build(raw: Path, database: Path, state: str, year: int, as_of: date) -> None
     draft.unlink(missing_ok=True)
     con = duckdb.connect(str(draft))
     try:
+        con.execute("SET threads = 2")  # three states build at once, so leave the computer usable
         con.execute("SET VARIABLE raw = ?", [raw.as_posix()])
         con.execute("SET VARIABLE state = ?", [state])
         con.execute("SET VARIABLE plan_year = ?", [year])
+        con.execute(
+            "SET VARIABLE plan_list_year = ?", [state_exchanges.plan_list_year(state, year)]
+        )
         con.execute("SET VARIABLE as_of = ?", [as_of])
         for script in ("build.sql", "checks.sql"):
             con.execute((HERE / script).read_text(encoding="utf-8"))
@@ -104,13 +109,14 @@ def report(database: Path) -> None:
     con.close()
 
 
-def download_checks(folders: dict[str, Path]) -> None:
+def download_checks(folders: dict[str, Path], year: int) -> None:
     """Everything but the insurer directories: official lists, price files, NPI registry."""
     with download.new_client() as client:
         print("Official facility lists", flush=True)
         download.download_official_lists(client, folders)
         print("Price files", flush=True)
-        price_files.download_price_files(client, folders)
+        years = {s: {year, state_exchanges.plan_list_year(s, year)} for s in folders}
+        price_files.download_price_files(client, folders, years, DATA / "shared")
         print("NPI registry", flush=True)
         archive = download.download_registry(client, DATA / "shared", date.today())
         download.extract_registry(archive, folders)
@@ -125,10 +131,10 @@ def download_states(states: list[str], year: int) -> None:
             shutil.rmtree(raw / "facilities", ignore_errors=True)
     with download.new_client() as client:
         print("Plans and insurers", flush=True)
-        download.download_plans(client, folders, year)
+        download.download_plans(client, folders, year, DATA / "shared")
         print("Insurer files", flush=True)
         download.download_facilities(client, folders, progress)
-    download_checks(folders)
+    download_checks(folders, year)
     for raw in folders.values():
         (raw / "downloaded_on.txt").write_text(date.today().isoformat(), encoding="utf-8")
     shutil.rmtree(progress)
@@ -153,7 +159,7 @@ def main() -> None:
     if args.step in ("all", "download"):
         download_states(states, args.year)
     if args.step == "checks":
-        download_checks({state: DATA / f"{state}_{args.year}" for state in states})
+        download_checks({s: DATA / f"{s}_{args.year}" for s in states}, args.year)
     if args.step in ("all", "build"):
         with ProcessPoolExecutor(min(3, len(states))) as processes:
             problems = [

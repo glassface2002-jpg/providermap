@@ -54,7 +54,7 @@ CREATE MACRO name_words(name, city) AS
             ),
             lambda w: length(w) >= 3
                 AND NOT list_contains(string_split(coalesce(clean_text(city), ''), ' '), w)
-                AND NOT regexp_full_match(w, 'THE|AND|FOR|INC|LLC|PLLC|LLP|LTD|CORP|CORPORATION|COMPANY|HEALTH|HEALTHCARE|MEDICAL|MEDICINE|CENTERS?|CTR|CLINICS?|CLINICAL|CARE|SERVICES?|HOSPITALS?|PHARMACY|PHARMACIES|DRUGS?|STORES?|LABS?|LABORATORY|LABORATORIES|COMMUNITY|FAMILY|SUPPLY|SUPPLIES|HOME|GROUP|ASSOCIATES|EQUIPMENT|DME|REGIONAL|COUNTY|STATE|DIAGNOSTICS?|PHYSICIANS?|DOCTORS?|SPECIALISTS?|DENTAL|VISION|EYE|SYSTEMS?|SOLUTIONS?|HOLDINGS?|ADVANCED?|PREMIER|UNIVERSITY|REHAB|CITY|MART|AMERICA|AMERICAN|NATIONAL|UNITED|NORTH|SOUTH|EAST|WEST|SAINT|NORTHERN|SOUTHERN|EASTERN|WESTERN|CENTRAL|ALABAMA|ALASKA|ARIZONA|ARKANSAS|CAROLINA|DAKOTA|DELAWARE|FLORIDA|HAMPSHIRE|HAWAII|INDIANA|IOWA|KANSAS|LOUISIANA|MICHIGAN|MISSISSIPPI|MISSOURI|MONTANA|NEBRASKA|OHIO|OKLAHOMA|TENNESSEE|TEXAS|UTAH|VIRGINIA|WISCONSIN|WYOMING|NEW')
+                AND NOT regexp_full_match(w, 'THE|AND|FOR|INC|LLC|PLLC|LLP|LTD|CORP|CORPORATION|COMPANY|HEALTH|HEALTHCARE|MEDICAL|MEDICINE|CENTERS?|CTR|CLINICS?|CLINICAL|CARE|SERVICES?|HOSPITALS?|PHARMACY|PHARMACIES|DRUGS?|STORES?|LABS?|LABORATORY|LABORATORIES|COMMUNITY|FAMILY|SUPPLY|SUPPLIES|HOME|GROUP|ASSOCIATES|EQUIPMENT|DME|REGIONAL|COUNTY|STATE|DIAGNOSTICS?|PHYSICIANS?|DOCTORS?|SPECIALISTS?|DENTAL|VISION|EYE|SYSTEMS?|SOLUTIONS?|HOLDINGS?|ADVANCED?|PREMIER|UNIVERSITY|REHAB|CITY|MART|AMERICA|AMERICAN|NATIONAL|UNITED|NORTH|SOUTH|EAST|WEST|SAINT|NORTHERN|SOUTHERN|EASTERN|WESTERN|CENTRAL|ALABAMA|ALASKA|ARIZONA|ARKANSAS|CAROLINA|DAKOTA|DELAWARE|FLORIDA|HAMPSHIRE|HAWAII|INDIANA|IOWA|KANSAS|LOUISIANA|MICHIGAN|MISSISSIPPI|MISSOURI|MONTANA|NEBRASKA|OHIO|OKLAHOMA|TENNESSEE|TEXAS|UTAH|VIRGINIA|WISCONSIN|WYOMING|NEW|COLORADO|COLUMBIA|GEORGIA|IDAHO|ILLINOIS|JERSEY|KENTUCKY|MAINE|MARYLAND|NEVADA|PENNSYLVANIA|WASHINGTON')
         ),
         lambda w: left(w, 5)
     );
@@ -127,7 +127,11 @@ SELECT
     a.phone AS phone,
     p.plan_id AS plan_id,
     p.tier AS tier,
-    list_contains(p.years, getvariable('plan_year')) AS right_year
+    -- Where only last year's plan list exists, a plan listed for that year counts too.
+    CASE
+        WHEN list_contains(p.years, getvariable('plan_year')) THEN getvariable('plan_year')
+        WHEN list_contains(p.years, getvariable('plan_list_year')) THEN getvariable('plan_list_year')
+    END AS plan_year
 FROM by_plan
 UNION ALL
 -- A price file gives only an NPI, so the name and address are the registry's.
@@ -145,7 +149,7 @@ SELECT
     n.phone,
     p.plan_id,
     NULL,
-    true
+    NULL  -- price files do not say
 FROM read_csv(getvariable('raw') || '/price_plans.csv', all_varchar = true, header = true) p
 JOIN read_csv(getvariable('raw') || '/price_npis.csv', all_varchar = true, header = true) x USING (url)
 JOIN nppes n ON n.npi = x.npi
@@ -159,13 +163,13 @@ SELECT
     l.*,
     CASE
         WHEN l.state IS DISTINCT FROM getvariable('state') THEN 'Address in another state'
-        WHEN NOT coalesce(l.right_year, false) THEN 'Listed for another plan year'
+        WHEN l.plan_year IS NULL AND l.source = 'Directory' THEN 'Listed for another plan year'
         WHEN p.plan_id IS NULL THEN 'Plan not on the CMS medical plan list'
-        WHEN l.address IS NULL OR l.address = '' THEN 'No street address'
+        WHEN clean_text(l.address) IS NULL THEN 'No street address'
         ELSE 'Kept'
     END AS outcome,
     -- Same NPI at the same street address is one facility, however it is spelled.
-    md5(l.state || '|' || l.npi || '|' || coalesce(address_key(l.address, l.zip), clean_text(l.address) || ' ' || l.zip))[:12]
+    md5(l.state || '|' || l.npi || '|' || coalesce(address_key(l.address, l.zip), concat_ws(' ', clean_text(l.address), l.zip)))[:12]
         AS facility_id
 FROM listings l
 LEFT JOIN plans p USING (plan_id);
@@ -205,6 +209,7 @@ SELECT
     plan_id,
     any_value(issuer_id) AS issuer_id,
     min(source) AS source,
+    max(plan_year) AS plan_year,
     string_agg(DISTINCT tier, ', ' ORDER BY tier) AS tier,
     max(last_updated) AS last_updated
 FROM sorted_listings
