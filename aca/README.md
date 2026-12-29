@@ -8,6 +8,7 @@ separate from the provider database: nothing here reads or writes `providermap.d
 pip install -e ".[aca]"
 python -m aca.run AZ 2027                # one state: download, build, report
 python -m aca.run ALL 2027               # every state on HealthCare.gov
+python -m aca.run ALL 2027 --step checks # refresh the official lists, price files and registry only
 python -m aca.run ALL 2027 --step build  # rebuild from the files already downloaded
 ```
 
@@ -22,17 +23,19 @@ failed, the insurer shows as `Partial`: run that state again.
 2. **Listings:** CMS's link file leads to each insurer's directory. Many insurers share one file
    between states, so each file is read once and split by state. Only facility records for
    those plans are kept.
-3. **Checks:** every facility is compared with the national NPI registry and with Medicare's
-   lists of hospitals, nursing homes, dialysis centers and more.
+3. **Price files:** when an insurer's directory cannot be downloaded, its public price files show
+   which NPIs have a contract. This covers UnitedHealthcare and Blue Cross NC.
+4. **Checks:** every facility is compared with the national NPI registry and with government lists
+   of hospitals, nursing homes, pharmacies, medical suppliers, labs, health centers and more.
 
-`download.py` does the downloading, `build.sql` makes the tables, `checks.sql` does the checks.
+`download.py` and `price_files.py` do the downloading, `build.sql` makes the tables, `checks.sql` does the checks.
 
 ## The five checks
 
 | Check | Passes when |
 |---|---|
 | Real NPI | The NPI is active and belongs to an organization |
-| Official list | Medicare lists the same NPI (dialysis: same address, because that list has no NPIs) |
+| Official list | A government list has the same NPI. Lists without NPIs need the same type, address and name |
 | Address | The insurer's address matches the NPI registry or Medicare |
 | Duplicates | One row per NPI and street address, however it is spelled |
 | Fresh | The insurer updated it within 90 days, for the right plan year |
@@ -40,7 +43,7 @@ failed, the insurer shows as `Partial`: run that state again.
 | Rating | Meaning |
 |---|---|
 | High | Passed every check |
-| Medium | Real and fresh, but only the address or the official list agrees. Some types, such as pharmacies and urgent care, have no official list to check |
+| Medium | Real and fresh, but only the address or the official list agrees. Some types, such as doctors' offices and urgent care, have no official list to check |
 | Low | A check failed, or nothing outside the insurer confirms the address. Low means unproven, not always wrong |
 
 `rating_reason` says which one applies to each facility. When Medicare has a different NPI for the
@@ -65,8 +68,12 @@ That can be an old owner the insurer never updated, or a second NPI for the same
 - `category` follows the NPI. A clinic that bills under a hospital's NPI shows as Hospital, so do
   not read the Hospital count as a number of hospitals.
 - It covers the 29 states on HealthCare.gov. The other states and DC run their own marketplaces.
-- UnitedHealthcare, Blue Cross NC, Wellmark (Iowa and South Dakota) and MercyCare (Wisconsin) do
-  not allow automated downloads, so their plans are marked `Missing`. Check `issuers` before
-  comparing states.
+- Price files show a contract, not a location, and describe the 2026 network. The address comes from
+  the NPI registry. A facility found only there is Medium if an official list has it, otherwise
+  Low, never High. `in_directory` and `facility_plans.source` tell them apart.
+- UnitedHealthcare labels its price files by product, so all of a product's plans get the same
+  facilities. Part of Blue Cross NC's plans have no usable price file.
+- Wellmark (Iowa and South Dakota), MercyCare (Wisconsin) and one UnitedHealthcare company in
+  Arizona are still `Missing`. Check `issuers` before comparing states.
 - West Virginia, Delaware and Wyoming are nearly all Low because their main insurers' files were
   last updated in September 2026. `rating_reason` separates that from an address problem.

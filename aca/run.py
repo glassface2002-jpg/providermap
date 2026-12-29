@@ -16,7 +16,7 @@ from pathlib import Path
 
 import duckdb
 
-from . import download
+from . import download, price_files
 
 HERE = Path(__file__).parent
 DATA = HERE.parent / "database" / "aca"
@@ -104,6 +104,18 @@ def report(database: Path) -> None:
     con.close()
 
 
+def download_checks(folders: dict[str, Path]) -> None:
+    """Everything but the insurer directories: official lists, price files, NPI registry."""
+    with download.new_client() as client:
+        print("Official facility lists", flush=True)
+        download.download_official_lists(client, folders)
+        print("Price files", flush=True)
+        price_files.download_price_files(client, folders)
+        print("NPI registry", flush=True)
+        archive = download.download_registry(client, DATA / "shared", date.today())
+        download.extract_registry(archive, folders)
+
+
 def download_states(states: list[str], year: int) -> None:
     folders = {state: DATA / f"{state}_{year}" for state in states}
     progress = DATA / f"progress_{year}"
@@ -114,13 +126,9 @@ def download_states(states: list[str], year: int) -> None:
     with download.new_client() as client:
         print("Plans and insurers", flush=True)
         download.download_plans(client, folders, year)
-        print("Official facility lists", flush=True)
-        download.download_official_lists(client, folders)
         print("Insurer files", flush=True)
         download.download_facilities(client, folders, progress)
-        print("NPI registry", flush=True)
-        archive = download.download_registry(client, DATA / "shared", date.today())
-        download.extract_registry(archive, folders)
+    download_checks(folders)
     for raw in folders.values():
         (raw / "downloaded_on.txt").write_text(date.today().isoformat(), encoding="utf-8")
     shutil.rmtree(progress)
@@ -134,7 +142,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])  # type: ignore[union-attr]
     parser.add_argument("states", nargs="+", type=str.upper, help="like AZ, or ALL")
     parser.add_argument("year", type=int)
-    parser.add_argument("--step", choices=["all", "download", "build", "report"], default="all")
+    parser.add_argument(
+        "--step", choices=["all", "download", "checks", "build", "report"], default="all"
+    )
     args = parser.parse_args()
 
     states = STATES if args.states == ["ALL"] else args.states
@@ -142,6 +152,8 @@ def main() -> None:
 
     if args.step in ("all", "download"):
         download_states(states, args.year)
+    if args.step == "checks":
+        download_checks({state: DATA / f"{state}_{args.year}" for state in states})
     if args.step in ("all", "build"):
         with ProcessPoolExecutor(min(3, len(states))) as processes:
             problems = [
@@ -151,7 +163,7 @@ def main() -> None:
         combine({s: path for s, path in built.items() if path.exists()}, everything)
         if problems:
             raise SystemExit("\n".join(problems))
-    if args.step != "download":
+    if args.step not in ("download", "checks"):
         report(database_path(states[0], args.year) if len(states) == 1 else everything)
 
 

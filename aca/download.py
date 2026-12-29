@@ -40,6 +40,12 @@ ENROLLMENT_LISTS = {
 }
 SURGERY_CENTERS_ID = "4jcv-atw7"
 DIALYSIS_ID = "23ew-n7w9"
+SUPPLIERS_ID = "ct36-nrcq"
+LABS_TITLE = "Provider of Services File - Clinical Laboratories"
+HEALTH_CENTERS_URL = (
+    "https://data.hrsa.gov/DataDownload/DD_Files/"
+    "Health_Center_Service_Delivery_and_LookAlike_Sites.csv"
+)
 
 # Files the insurer itself names as holding only individual people.
 PEOPLE_ONLY_FILE = re.compile(r"provider_individual_", re.I)
@@ -391,10 +397,10 @@ def download_official_lists(client: httpx.Client, folders: dict[str, Path]) -> N
                     }
                 )
 
-    def provider_data(dataset_id: str) -> list[dict[str, str]]:
+    def provider_data(dataset_id: str, state_column: str = "State") -> list[dict[str, str]]:
         meta = client.get(CMS_DATASET_URL.format(dataset_id=dataset_id)).raise_for_status().json()
         found = read_csv_url(client, meta["distribution"][0]["downloadURL"])
-        return [r for r in found if r["State"] in folders]
+        return [r for r in found if r[state_column] in folders]
 
     centers = provider_data(SURGERY_CENTERS_ID)
     newest = max(r["Year"] for r in centers)
@@ -423,6 +429,47 @@ def download_official_lists(client: httpx.Client, folders: dict[str, Path]) -> N
                 "zip": row["ZIP Code"][:5],
             }
         )
+    # The lists below have no usable NPI, so they are matched on address and name instead.
+    for row in provider_data(SUPPLIERS_ID, "practicestate"):
+        for category in ("Medical equipment", "Pharmacy"):
+            rows.append(
+                {
+                    "state": row["practicestate"],
+                    "category": category,
+                    "ccn": row["provider_id"],
+                    "name": f"{row['businessname']} / {row['practicename']}",
+                    "address": row["practiceaddress1"],
+                    "city": row["practicecity"],
+                    "zip": row["practicezip9code"][:5],
+                }
+            )
+    for row in read_csv_url(client, latest_enrollment_url(catalog, LABS_TITLE)):
+        if row["STATE_CD"] in folders and row["PGM_TRMNTN_CD"] == "00":  # still certified
+            rows.append(
+                {
+                    "state": row["STATE_CD"],
+                    "category": "Laboratory",
+                    "ccn": row["PRVDR_NUM"],
+                    "name": row["FAC_NAME"],
+                    "address": row["ST_ADR"],
+                    "city": row["CITY_NAME"],
+                    "zip": row["ZIP_CD"][:5],
+                }
+            )
+    for row in read_csv_url(client, HEALTH_CENTERS_URL):
+        if row["Site State Abbreviation"] in folders and row["Site Status Description"] == "Active":
+            rows.append(
+                {
+                    "state": row["Site State Abbreviation"],
+                    "category": "Health center",
+                    "ccn": row["BPHC Assigned Number"],
+                    "name": f"{row['Site Name']} / {row['Health Center Name']}",
+                    "address": row["Site Address"],
+                    "city": row["Site City"],
+                    "zip": row["Site Postal Code"][:5],
+                }
+            )
+
     columns = ["category", "ccn", "npi", "name", "address", "city", "zip"]
     for state, raw in folders.items():
         write_csv(raw / "official.csv", [r for r in rows if r["state"] == state], columns)
@@ -463,6 +510,11 @@ def listed_npis(raw: Path, state: str) -> set[str]:
     return wanted
 
 
+def price_file_npis(raw: Path) -> set[str]:
+    with (raw / "price_npis.csv").open(encoding="utf-8") as fh:
+        return {row["npi"] for row in csv.DictReader(fh)}
+
+
 def registry_rows(archive: zipfile.ZipFile, prefix: str, wanted: set[str]) -> Iterator[dict]:
     """Rows for the wanted NPIs. Checks the start of each line first, which is much faster."""
     name = next(
@@ -493,22 +545,32 @@ def simplify_registry_row(row: dict[str, str]) -> dict[str, Any]:
                 "zip": row["Provider Business Practice Location Address Postal Code"][:5],
             }
         ],
+        "city": row["Provider Business Practice Location Address City Name"],
+        "state": row["Provider Business Practice Location Address State Name"],
+        "phone": row["Provider Business Practice Location Address Telephone Number"],
     }
 
 
 def extract_registry(archive_path: Path, folders: dict[str, Path]) -> None:
-    """Save the registry's record, with every practice address, for each listed NPI."""
+    """Save the registry's record, with every practice address, for each listed NPI.
+
+    Price files list NPIs without an address, so theirs comes from here. Only organizations
+    registered in the state are kept.
+    """
     with ProcessPoolExecutor(min(8, len(folders))) as processes:
         listed = dict(
             zip(folders, processes.map(listed_npis, folders.values(), folders), strict=True)
         )
+    priced = {state: price_file_npis(raw) for state, raw in folders.items()}
     wanted = set().union(*listed.values())
+    extra = set().union(*priced.values()) - wanted
     with zipfile.ZipFile(archive_path) as archive:
         found = {
             row["NPI"]: simplify_registry_row(row)
-            for row in registry_rows(archive, "npidata_pfile", wanted)
+            for row in registry_rows(archive, "npidata_pfile", wanted | extra)
+            if row["NPI"] in wanted or row["Entity Type Code"] == "2"
         }
-        for row in registry_rows(archive, "pl_pfile", wanted & set(found)):
+        for row in registry_rows(archive, "pl_pfile", set(found)):
             found[row["NPI"]]["places"].append(
                 {
                     "address": row["Provider Secondary Practice Location Address- Address Line 1"],
@@ -517,6 +579,7 @@ def extract_registry(archive_path: Path, folders: dict[str, Path]) -> None:
             )
     for state, raw in folders.items():
         with (raw / "nppes.jsonl").open("w", encoding="utf-8") as out:
-            for npi in sorted(listed[state]):
+            local = {n for n in priced[state] if n in found and found[n]["state"] == state}
+            for npi in sorted(listed[state] | local):
                 out.write(json.dumps(found.get(npi) or {"npi": npi, "places": []}) + "\n")
-    print(f"  {len(found)} of {len(wanted)} NPIs are in the registry", flush=True)
+    print(f"  {len(wanted & set(found))} of {len(wanted)} NPIs are in the registry", flush=True)

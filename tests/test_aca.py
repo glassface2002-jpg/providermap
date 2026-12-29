@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import zipfile
 from datetime import date
@@ -11,11 +12,12 @@ import pytest
 
 duckdb = pytest.importorskip("duckdb")
 
-from aca import download  # noqa: E402
+from aca import download, price_files  # noqa: E402
 from aca.run import build, combine  # noqa: E402
 
 PLAN = "11111AZ0010001"
 HOSPITAL, CLINIC, PERSON, CLOSED = "1000000001", "1000000002", "1000000003", "1000000004"
+PRICED, FAR = "1000000005", "1000000006"
 
 
 def listing(npi: str, address: str, **changes) -> dict:
@@ -51,6 +53,9 @@ def build_database(tmp_path: Path, listings: list[dict], nppes: list[dict], **fi
         "22222AZ0010001,22222,Blocked Insurer\n",
         "issuers.csv": "issuer_id,issuer_name,index_url\n11111,Good Insurer,x\n22222,Blocked Insurer,y\n",
         "source_files.csv": "issuer_id,url,status,records,kept\n11111,a,ok,5,5\n22222,y,http 403,,\n",
+        "price_plans.csv": "issuer_id,plan_id,url,last_updated_on\n",
+        "price_npis.csv": "url,npi\n",
+        "price_sources.csv": "issuer_id,url,status,records,kept\n",
         "official.csv": "category,ccn,npi,name,address,city,zip\n"
         f"Hospital,030001,{HOSPITAL},BIG HOSPITAL,100 NORTH MAIN STREET,PHOENIX,85001\n"
         "Dialysis,032500,,KIDNEY PLACE,7 E OAK AVE,PHOENIX,85001\n",
@@ -350,6 +355,8 @@ def test_a_cut_off_download_leaves_no_file(tmp_path):
 
 def test_registry_file_is_read_for_listed_facilities_only(tmp_path):
     (tmp_path / "facilities").mkdir()
+    priced = f"url,npi\nx,{PERSON}\nx,{PRICED}\nx,{FAR}\n"
+    (tmp_path / "price_npis.csv").write_text(priced)
     listings = [listing(HOSPITAL, "1 A St"), listing(CLOSED, "2 B St"), listing(CLINIC, "3 C St")]
     text = "\n".join(json.dumps(x) for x in listings)
     (tmp_path / "facilities" / "0.jsonl").write_text(text, encoding="utf-8")
@@ -364,6 +371,9 @@ def test_registry_file_is_read_for_listed_facilities_only(tmp_path):
         "Healthcare Provider Primary Taxonomy Switch_1",
         "Healthcare Provider Taxonomy Code_2",
         "Healthcare Provider Primary Taxonomy Switch_2",
+        "Provider Business Practice Location Address City Name",
+        "Provider Business Practice Location Address State Name",
+        "Provider Business Practice Location Address Telephone Number",
     ]
     second = [
         "NPI",
@@ -391,9 +401,27 @@ def test_registry_file_is_read_for_listed_facilities_only(tmp_path):
                     "N",
                     "282N00000X",
                     "Y",
+                    "PHOENIX",
+                    "AZ",
+                    "6025550100",
                 ],
-                [CLOSED, "", "", "", "", "", "", "", ""],
-                [PERSON, "1", "", "9 Z ST", "85001", "207Q00000X", "Y", "", ""],
+                [CLOSED] + [""] * 11,
+                [PERSON, "1", "", "9 Z ST", "85001", "207Q00000X", "Y", "", "", "MESA", "AZ", ""],
+                [
+                    PRICED,
+                    "2",
+                    "LAB",
+                    "8 Y ST",
+                    "85001",
+                    "291U00000X",
+                    "Y",
+                    "",
+                    "",
+                    "MESA",
+                    "AZ",
+                    "",
+                ],
+                [FAR, "2", "LAB", "8 Y ST", "75001", "291U00000X", "Y", "", "", "DALLAS", "TX", ""],
             ),
         )
         z.writestr("pl_pfile_1.csv", table(second, [HOSPITAL, "5 E ST", "85002"]))
@@ -401,7 +429,7 @@ def test_registry_file_is_read_for_listed_facilities_only(tmp_path):
 
     lines = (tmp_path / "nppes.jsonl").read_text(encoding="utf-8").splitlines()
     saved = {r["npi"]: r for r in map(json.loads, lines)}
-    assert set(saved) == {HOSPITAL, CLOSED, CLINIC}
+    assert set(saved) == {HOSPITAL, CLOSED, CLINIC, PRICED}  # not the person, nor Texas
     assert saved[HOSPITAL]["taxonomy_code"] == "282N00000X"
     assert saved[HOSPITAL]["name"] == "BIG, HOSPITAL"
     assert [p["zip"] for p in saved[HOSPITAL]["places"]] == ["85001", "85002"]
@@ -438,3 +466,91 @@ def test_street_spellings(tmp_path, one, other, same):
     con.execute(script[: script.index("CREATE TABLE plans")])
     query = "SELECT coalesce(address_key(?, '85001') = address_key(?, '85001'), false)"
     assert con.execute(query, [one, other]).fetchone() == (same,)
+
+
+@pytest.mark.parametrize(
+    ("name", "matches"),
+    [
+        ("WALGREENS #11966", True),
+        ("Walgreen Co", True),
+        ("PHOENIX FAMILY MEDICINE", False),
+        ("CVS PHARMACY", False),
+    ],
+)
+def test_lists_without_npis_need_the_same_name(tmp_path, name, matches):
+    con = build_database(
+        tmp_path,
+        [listing(CLINIC, "5 Elm St Ste 2", facility_name="Walgreens Phoenix Pharmacy 11966")],
+        [registry(CLINIC, "5 ELM ST", "3336C0003X", name="WALGREEN ARIZONA DRUG CO")],
+        **{
+            "official.csv": "category,ccn,npi,name,address,city,zip\n"
+            f"Pharmacy,1,,{name},5 ELM STREET,PHOENIX,85001\n"
+        },
+    )
+    assert ratings(con)[CLINIC][0] == ("High" if matches else "Medium")
+
+
+def test_a_lab_inside_a_pharmacy_is_not_the_pharmacys_lab(tmp_path):
+    lab = "LABORATORY CORPORATION OF AMERICA HOLDINGS"
+    con = build_database(
+        tmp_path,
+        [
+            listing(CLINIC, "5 Elm St", facility_name="Labcorp at Walgreens"),
+            listing(HOSPITAL, "9 Oak St", facility_name="Labcorp at Walgreens"),
+        ],
+        [
+            registry(CLINIC, "5 ELM ST", "291U00000X", name=lab),
+            registry(HOSPITAL, "9 OAK ST", "291U00000X", name=lab),
+        ],
+        **{
+            "official.csv": "category,ccn,npi,name,address,city,zip\n"
+            "Laboratory,1,,WALGREENS #03159,5 ELM STREET,PHOENIX,85001\n"
+            "Laboratory,2,,LABCORP PHOENIX,9 OAK STREET,PHOENIX,85001\n"
+        },
+    )
+    assert ratings(con)[CLINIC][0] == "Medium"
+    assert ratings(con)[HOSPITAL][0] == "High"
+
+
+def test_price_files_fill_gaps_but_never_earn_high(tmp_path):
+    con = build_database(
+        tmp_path,
+        [listing(CLINIC, "5 Elm St", facility_name="Directory name")],
+        [
+            registry(HOSPITAL, "100 N MAIN ST", "282N00000X", city="PHOENIX", state="AZ"),
+            registry(CLINIC, "5 ELM ST", "261Q00000X", city="PHOENIX", state="AZ"),
+            registry(PRICED, "9 OAK ST", "291U00000X", city="PHOENIX", state="AZ"),
+        ],
+        **{
+            "price_plans.csv": "issuer_id,plan_id,url,last_updated_on\n"
+            "22222,22222AZ0010001,x,2026-12-01\n",
+            "price_npis.csv": f"url,npi\nx,{HOSPITAL}\nx,{CLINIC}\nx,{PRICED}\nx,{PERSON}\n",
+        },
+    )
+    assert ratings(con) == {
+        HOSPITAL: ("Medium", "Only in a price file, but on an official list"),
+        CLINIC: ("Medium", "Address agrees, no official list for this type"),
+        PRICED: ("Low", "Only in a price file, which gives no location"),
+    }
+    row = "SELECT facility_name, insurers_listing FROM facilities WHERE npi = ?"
+    assert con.execute(row, [CLINIC]).fetchone() == ("Directory name", 2)
+    status = "SELECT status, facilities FROM issuers WHERE issuer_id = '22222'"
+    assert con.execute(status).fetchone() == ("Partial", 3)  # too few to trust
+    sources = "SELECT DISTINCT source FROM facility_plans WHERE issuer_id = '22222'"
+    assert con.execute(sources).fetchall() == [("Price file",)]
+
+
+@pytest.mark.parametrize("size", [1, 50, 10_000])
+def test_price_file_is_read_up_to_the_prices(size):
+    start = b'{"last_updated_on": "2026-12-01", "provider_references": [{"npi": [1000000001,'
+    parts = [start, b'"1000000002"]}], "in_network": [{"npi": [1999999999]}']
+    packed = b"".join(gzip.compress(p) for p in parts)  # real files come in several gzip parts
+    chunks = [packed[i : i + size] for i in range(0, len(packed), size)]
+    found = price_files.read_providers(price_files.unzip(chunks))
+    assert found == ({HOSPITAL, CLINIC}, "2026-12-01")
+
+
+@pytest.mark.parametrize("text", [b"", b"{}", b'{"npi": [1000000001]}', b'{"in_network": []}'])
+def test_an_unfinished_price_file_is_an_error(text):
+    with pytest.raises(ValueError):
+        price_files.read_providers([text])

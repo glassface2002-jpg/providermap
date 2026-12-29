@@ -38,6 +38,27 @@ CREATE MACRO street_key(address) AS
 CREATE MACRO address_key(address, zip) AS
     street_key(address) || ' ' || left(zip, 5);
 
+-- The telling words of a name, shortened: "WALGREENS #11966" becomes [WALGR, 11966]. Words
+-- that many facilities share, and the city, say nothing about who it is.
+CREATE MACRO name_words(name, city) AS
+    list_transform(
+        list_filter(
+            string_split(
+                regexp_replace(
+                    replace(
+                        clean_text(replace(name, '''', '')),
+                        'LABORATORY CORPORATION OF AMERICA', 'LABCORP'
+                    ),
+                    ' AT .*$', ''  -- "Labcorp at Walgreens" is Labcorp
+                ), ' '
+            ),
+            lambda w: length(w) >= 3
+                AND NOT list_contains(string_split(coalesce(clean_text(city), ''), ' '), w)
+                AND NOT regexp_full_match(w, 'THE|AND|FOR|INC|LLC|PLLC|LLP|LTD|CORP|CORPORATION|COMPANY|HEALTH|HEALTHCARE|MEDICAL|MEDICINE|CENTERS?|CTR|CLINICS?|CLINICAL|CARE|SERVICES?|HOSPITALS?|PHARMACY|PHARMACIES|DRUGS?|STORES?|LABS?|LABORATORY|LABORATORIES|COMMUNITY|FAMILY|SUPPLY|SUPPLIES|HOME|GROUP|ASSOCIATES|EQUIPMENT|DME|REGIONAL|COUNTY|STATE|DIAGNOSTICS?|PHYSICIANS?|DOCTORS?|SPECIALISTS?|DENTAL|VISION|EYE|SYSTEMS?|SOLUTIONS?|HOLDINGS?|ADVANCED?|PREMIER|UNIVERSITY|REHAB|CITY|MART|AMERICA|AMERICAN|NATIONAL|UNITED|NORTH|SOUTH|EAST|WEST|SAINT|NORTHERN|SOUTHERN|EASTERN|WESTERN|CENTRAL|ALABAMA|ALASKA|ARIZONA|ARKANSAS|CAROLINA|DAKOTA|DELAWARE|FLORIDA|HAMPSHIRE|HAWAII|INDIANA|IOWA|KANSAS|LOUISIANA|MICHIGAN|MISSISSIPPI|MISSOURI|MONTANA|NEBRASKA|OHIO|OKLAHOMA|TENNESSEE|TEXAS|UTAH|VIRGINIA|WISCONSIN|WYOMING|NEW')
+        ),
+        lambda w: left(w, 5)
+    );
+
 -- ---------------------------------------------------------------- source tables
 
 CREATE TABLE plans AS
@@ -51,7 +72,7 @@ SELECT
     status,
     records::BIGINT AS records_read,
     kept::BIGINT AS facilities_kept
-FROM read_csv(getvariable('raw') || '/source_files.csv', all_varchar = true, quote = '"', escape = '"');
+FROM read_csv([getvariable('raw') || '/source_files.csv', getvariable('raw') || '/price_sources.csv'], all_varchar = true, quote = '"', escape = '"');
 
 CREATE TABLE official_facilities AS
 SELECT *, address_key(address, zip) AS address_key
@@ -64,7 +85,7 @@ FROM read_json(
     format = 'newline_delimited',
     columns = {
         npi: 'VARCHAR', is_active: 'BOOLEAN', is_organization: 'BOOLEAN', name: 'VARCHAR',
-        taxonomy_code: 'VARCHAR',
+        taxonomy_code: 'VARCHAR', city: 'VARCHAR', state: 'VARCHAR', phone: 'VARCHAR',
         places: 'STRUCT(address VARCHAR, zip VARCHAR)[]'
     }
 );
@@ -92,6 +113,7 @@ by_plan AS (
     SELECT * EXCLUDE (plans), unnest(plans) AS p FROM by_address
 )
 SELECT
+    'Directory' AS source,
     issuer_id,
     npi,
     -- Some insurers publish an apostrophe as the text \u0027.
@@ -106,7 +128,28 @@ SELECT
     p.plan_id AS plan_id,
     p.tier AS tier,
     list_contains(p.years, getvariable('plan_year')) AS right_year
-FROM by_plan;
+FROM by_plan
+UNION ALL
+-- A price file gives only an NPI, so the name and address are the registry's.
+SELECT
+    'Price file',
+    p.issuer_id,
+    n.npi,
+    n.name,
+    NULL,
+    try_cast(p.last_updated_on AS DATE),
+    n.places[1].address,
+    n.city,
+    n.state,
+    n.places[1].zip,
+    n.phone,
+    p.plan_id,
+    NULL,
+    true
+FROM read_csv(getvariable('raw') || '/price_plans.csv', all_varchar = true, header = true) p
+JOIN read_csv(getvariable('raw') || '/price_npis.csv', all_varchar = true, header = true) x USING (url)
+JOIN nppes n ON n.npi = x.npi
+WHERE n.is_active AND n.is_organization AND n.state = getvariable('state');
 
 -- ---------------------------------------------------------------- filter and merge
 
@@ -127,9 +170,11 @@ SELECT
 FROM listings l
 LEFT JOIN plans p USING (plan_id);
 
+-- Where a directory and a price file list the same facility, the directory's details win.
 CREATE TEMP TABLE facility_base AS
 SELECT
     facility_id,
+    bool_or(source = 'Directory') AS in_directory,
     any_value(npi) AS npi,
     mode(facility_name) AS facility_name,
     mode(address) AS address,
@@ -139,10 +184,19 @@ SELECT
     mode(phone) AS phone,
     mode(insurer_type) AS insurer_type,
     address_key(mode(address), any_value(zip)) AS address_key,
-    count(DISTINCT issuer_id) AS insurers_listing,
+    any_value(insurers_listing) AS insurers_listing,
     max(last_updated) AS last_updated
 FROM sorted_listings
-WHERE outcome = 'Kept'
+JOIN (
+    SELECT
+        facility_id,
+        bool_or(source = 'Directory') AS has_directory,
+        count(DISTINCT issuer_id) AS insurers_listing
+    FROM sorted_listings
+    WHERE outcome = 'Kept'
+    GROUP BY facility_id
+) USING (facility_id)
+WHERE outcome = 'Kept' AND (source = 'Directory' OR NOT has_directory)
 GROUP BY facility_id;
 
 CREATE TABLE facility_plans AS
@@ -150,6 +204,7 @@ SELECT
     facility_id,
     plan_id,
     any_value(issuer_id) AS issuer_id,
+    min(source) AS source,
     string_agg(DISTINCT tier, ', ' ORDER BY tier) AS tier,
     max(last_updated) AS last_updated
 FROM sorted_listings

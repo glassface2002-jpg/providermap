@@ -32,16 +32,33 @@ FROM facility_base f
 LEFT JOIN nppes n USING (npi);
 
 CREATE TEMP TABLE official_match AS
-SELECT
-    t.facility_id,
-    min(o.category) AS category,
-    bool_or(o.address_key = t.address_key) AS same_address
-FROM typed t
-JOIN official_facilities o
-    ON o.npi = t.npi
-    -- The dialysis list has no NPIs, so it is matched on type and address instead.
-    OR (o.npi IS NULL AND o.category = t.registry_category AND o.address_key = t.address_key)
-GROUP BY t.facility_id;
+WITH matches AS (
+    SELECT t.facility_id, o.category, o.address_key = t.address_key AS same_address
+    FROM typed t
+    JOIN official_facilities o ON o.npi = t.npi
+    UNION ALL
+    -- Some lists have no NPIs. Those need the same type and address, and a name in common,
+    -- because a neighbor in the same building can be a different company. Dialysis centers
+    -- are the exception: they rarely share an address, and chains use many names.
+    SELECT t.facility_id, o.category, true
+    FROM typed t
+    JOIN official_facilities o
+        ON o.category = t.registry_category AND o.address_key = t.address_key
+    WHERE o.npi IS NULL
+        AND (
+            o.category = 'Dialysis'
+            OR clean_text(o.name) IN (clean_text(t.facility_name), clean_text(t.registry_name))
+            OR list_has_any(name_words(o.name, t.city), name_words(t.registry_name, t.city))
+            -- Labs often sit inside someone else's building, so only the legal name counts.
+            OR (
+                o.category <> 'Laboratory'
+                AND list_has_any(name_words(o.name, t.city), name_words(t.facility_name, t.city))
+            )
+        )
+)
+SELECT facility_id, min(category) AS category, bool_or(same_address) AS same_address
+FROM matches
+GROUP BY facility_id;
 
 -- Medicare has the same type of place at this address, but under another NPI. Often the
 -- facility changed owners and the insurer still lists the old one. Home health and hospice are
@@ -95,8 +112,11 @@ SELECT
     has_official_list,
     address_agrees,
     fresh,
+    in_directory,
     CASE
         WHEN NOT real_npi OR NOT fresh THEN 'Low'
+        WHEN NOT in_directory AND on_official_list THEN 'Medium'
+        WHEN NOT in_directory THEN 'Low'
         WHEN on_official_list AND address_agrees THEN 'High'
         WHEN on_official_list OR address_agrees OR official_name_at_address IS NOT NULL
             THEN 'Medium'
@@ -105,6 +125,9 @@ SELECT
     CASE
         WHEN NOT real_npi THEN 'NPI is not an active organization'
         WHEN NOT fresh THEN 'Insurer has not updated it in 90 days'
+        WHEN NOT in_directory AND on_official_list
+            THEN 'Only in a price file, but on an official list'
+        WHEN NOT in_directory THEN 'Only in a price file, which gives no location'
         WHEN on_official_list AND address_agrees THEN 'Passed every check'
         WHEN on_official_list THEN 'On an official list, address differs'
         WHEN official_name_at_address IS NOT NULL
@@ -127,6 +150,7 @@ WITH files AS (
 listed AS (
     SELECT
         issuer_id,
+        bool_or(source = 'Directory') AS has_directory,
         count(DISTINCT plan_id) AS plans_with_facilities,
         count(DISTINCT facility_id) AS facilities
     FROM facility_plans
@@ -137,6 +161,7 @@ SELECT
     i.issuer_name,
     CASE
         WHEN coalesce(l.facilities, 0) = 0 THEN 'Missing'
+        WHEN l.facilities >= 50 AND NOT l.has_directory THEN 'Price file'
         WHEN f.problem IS NOT NULL OR l.facilities < 50 THEN 'Partial'
         ELSE 'Loaded'
     END AS status,
