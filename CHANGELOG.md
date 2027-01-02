@@ -14,6 +14,8 @@ and this project uses [Semantic Versioning](https://semver.org/).
   High / Medium / Low rating for every facility. Price files fill in for insurers whose
   directories cannot be downloaded. `aca_evidence` says what connects each facility to a
   marketplace plan; Arizona hospitals are also checked against their own price files.
+  Phone numbers are compared with Medicare, HRSA and the NPI registry, and `phone_check` says
+  how well each one is backed up.
   See `aca/README.md`.
 - **Click a dot to see who the providers are (private lookup).** `build-map-data
   --private-out DIR` also writes `providers_private.parquet` (name, credentials, specialty,

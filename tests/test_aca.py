@@ -59,9 +59,9 @@ def build_database(
         "price_plans.csv": "issuer_id,plan_id,url,last_updated_on\n",
         "price_npis.csv": "url,npi\n",
         "price_sources.csv": "issuer_id,url,status,records,kept\n",
-        "official.csv": "category,ccn,npi,name,address,city,zip\n"
-        f"Hospital,030001,{HOSPITAL},BIG HOSPITAL,100 NORTH MAIN STREET,PHOENIX,85001\n"
-        "Dialysis,032500,,KIDNEY PLACE,7 E OAK AVE,PHOENIX,85001\n",
+        "official.csv": "category,ccn,npi,name,address,city,zip,phone\n"
+        f"Hospital,030001,{HOSPITAL},BIG HOSPITAL,100 NORTH MAIN STREET,PHOENIX,85001,\n"
+        "Dialysis,032500,,KIDNEY PLACE,7 E OAK AVE,PHOENIX,85001,\n",
         "nppes.jsonl": "\n".join(json.dumps(n) for n in nppes),
         "facilities/11111/0000.jsonl": "\n".join(json.dumps(x) for x in listings),
     }
@@ -132,8 +132,8 @@ def test_a_neighbor_in_the_same_office_building_is_not_a_match(tmp_path):
         [listing(CLINIC, "2929 N 44th St")],
         [registry(CLINIC, "2929 N 44TH ST", "251E00000X")],
         **{
-            "official.csv": "category,ccn,npi,name,address,city,zip\n"
-            f"Home health,037000,{PERSON},OTHER AGENCY,2929 N 44TH ST,PHOENIX,85001\n"
+            "official.csv": "category,ccn,npi,name,address,city,zip,phone\n"
+            f"Home health,037000,{PERSON},OTHER AGENCY,2929 N 44TH ST,PHOENIX,85001,\n"
         },
     )
     assert ratings(con)[CLINIC] == ("Medium", "Address agrees, not on the official list")
@@ -177,12 +177,12 @@ def test_spelling_variants_merge_and_nothing_disappears_silently(tmp_path):
 
 
 def test_quotes_inside_an_official_address_are_read(tmp_path):
-    row = f'Hospital,030001,{HOSPITAL},BIG HOSPITAL,"100 Main St ""A""",PHOENIX,85001\n'
+    row = f'Hospital,030001,{HOSPITAL},BIG HOSPITAL,"100 Main St ""A""",PHOENIX,85001,\n'
     con = build_database(
         tmp_path,
         [listing(HOSPITAL, "100 Main St")],
         [registry(HOSPITAL, "9 OTHER ST", "282N00000X")],
-        **{"official.csv": "category,ccn,npi,name,address,city,zip\n" + row},
+        **{"official.csv": "category,ccn,npi,name,address,city,zip,phone\n" + row},
     )
     assert ratings(con)[HOSPITAL][0] == "High"
 
@@ -486,8 +486,8 @@ def test_lists_without_npis_need_the_same_name(tmp_path, name, matches):
         [listing(CLINIC, "5 Elm St Ste 2", facility_name="Walgreens Phoenix Pharmacy 11966")],
         [registry(CLINIC, "5 ELM ST", "3336C0003X", name="WALGREEN ARIZONA DRUG CO")],
         **{
-            "official.csv": "category,ccn,npi,name,address,city,zip\n"
-            f"Pharmacy,1,,{name},5 ELM STREET,PHOENIX,85001\n"
+            "official.csv": "category,ccn,npi,name,address,city,zip,phone\n"
+            f"Pharmacy,1,,{name},5 ELM STREET,PHOENIX,85001,\n"
         },
     )
     assert ratings(con)[CLINIC][0] == ("High" if matches else "Medium")
@@ -506,9 +506,9 @@ def test_a_lab_inside_a_pharmacy_is_not_the_pharmacys_lab(tmp_path):
             registry(HOSPITAL, "9 OAK ST", "291U00000X", name=lab),
         ],
         **{
-            "official.csv": "category,ccn,npi,name,address,city,zip\n"
-            "Laboratory,1,,WALGREENS #03159,5 ELM STREET,PHOENIX,85001\n"
-            "Laboratory,2,,LABCORP PHOENIX,9 OAK STREET,PHOENIX,85001\n"
+            "official.csv": "category,ccn,npi,name,address,city,zip,phone\n"
+            "Laboratory,1,,WALGREENS #03159,5 ELM STREET,PHOENIX,85001,\n"
+            "Laboratory,2,,LABCORP PHOENIX,9 OAK STREET,PHOENIX,85001,\n"
         },
     )
     assert ratings(con)[CLINIC][0] == "Medium"
@@ -795,3 +795,83 @@ def test_a_po_box_is_not_a_confirmed_address(tmp_path, address):
         tmp_path, [listing(HOSPITAL, address)], [registry(HOSPITAL, "PO BOX 12", "282N00000X")]
     )
     assert ratings(con)[HOSPITAL] == ("Medium", "On an official list, address is a PO box")
+
+
+def phones(tmp_path, insurers: dict[str, str], medicare: str, registered: str, filler: int = 0):
+    """The phone chosen for the hospital when these sources each give a number."""
+    names = {"11111": "Good Insurer", "22222": "Blocked Insurer", "33333": "Third Insurer"}
+
+    def record(issuer: str, phone: str, address: str, npi: str = HOSPITAL) -> dict:
+        place = {"address": address, "city": "Phoenix", "state": "AZ", "zip": "85001"}
+        plans = [{"plan_id": f"{issuer}AZ0010001", "tier": "PREFERRED", "years": [2027]}]
+        return listing(
+            npi, address, issuer_id=issuer, addresses=[place | {"phone": phone}], plans=plans
+        )
+
+    listings = [record(issuer, phone, "100 N Main St") for issuer, phone in insurers.items()]
+    # The first insurer gives the same number for other places too.
+    first = next(iter(insurers.values()), "")
+    listings += [record("11111", first, f"{n} Oak Ave", CLINIC) for n in range(1, filler + 1)]
+    con = build_database(
+        tmp_path,
+        listings,
+        [
+            registry(HOSPITAL, "100 N MAIN ST", "282N00000X", phone=registered),
+            registry(CLINIC, "9 PINE ST", "261Q00000X"),
+        ],
+        **{
+            "plans.csv": "plan_id,issuer_id,issuer_name\n"
+            + "".join(f"{i}AZ0010001,{i},{name}\n" for i, name in names.items()),
+            "official.csv": "category,ccn,npi,name,address,city,zip,phone\n"
+            f"Hospital,030001,{HOSPITAL},BIG HOSPITAL,100 N MAIN ST,PHOENIX,85001,{medicare}\n",
+        },
+    )
+    return con.execute(
+        "SELECT phone, other_phone, phone_check FROM facilities WHERE npi = ?", [HOSPITAL]
+    ).fetchone()
+
+
+A, B, C, TOLL_FREE = "6025550101", "6025550102", "6025550103", "8005550100"
+
+
+@pytest.mark.parametrize(
+    ("insurers", "medicare", "registered", "expected"),
+    [
+        ([A], "(602) 555-0101", "", (A, None, "Confirmed")),
+        ([A], B, B, (B, A, "Confirmed")),
+        ([A, B], B, A, (B, None, "Confirmed")),  # in a tie, Medicare beats the registry
+        ([A, A], B, "", (A, B, "Insurers agree")),
+        ([A], B, "", (A, B, "Sources disagree")),
+        ([A], "", C, (A, C, "Sources disagree")),
+        ([A], "", "", (A, None, "One source")),
+        ([TOLL_FREE, TOLL_FREE], B, "", (B, TOLL_FREE, "Official list only")),
+        ([TOLL_FREE], "", "", (TOLL_FREE, None, "One source")),
+        ([""], B, "", (B, None, "Official list only")),
+        (["1-602-555-0101"], "", "", (A, None, "One source")),
+        (["999-999-9999"], "", "555", (None, None, "No phone")),
+    ],
+)
+def test_phone_is_chosen_by_votes(tmp_path, insurers, medicare, registered, expected):
+    given = dict(zip(["11111", "22222", "33333"], insurers, strict=False))
+    assert phones(tmp_path, given, medicare, registered) == expected
+
+
+def test_one_insurer_with_two_numbers_uses_the_one_it_lists_most(tmp_path):
+    def record(phone: str) -> dict:
+        place = {"address": "100 N Main St", "city": "Phoenix", "state": "AZ", "zip": "85001"}
+        return listing(HOSPITAL, "100 N Main St", addresses=[place | {"phone": phone}])
+
+    con = build_database(
+        tmp_path,
+        [record(A), record(B), record(B)],
+        [registry(HOSPITAL, "9 OTHER ST", "282N00000X")],
+    )
+    assert con.execute("SELECT phone FROM facilities").fetchone() == (B,)
+
+
+def test_a_number_used_at_many_addresses_loses_to_the_official_one(tmp_path):
+    assert phones(tmp_path, {"11111": A}, B, "", filler=4) == (B, A, "Official list only")
+
+
+def test_a_number_used_at_a_few_addresses_still_counts(tmp_path):
+    assert phones(tmp_path, {"11111": A}, B, "", filler=3) == (A, B, "Sources disagree")

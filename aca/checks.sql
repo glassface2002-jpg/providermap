@@ -31,16 +31,15 @@ SELECT
 FROM facility_base f
 LEFT JOIN nppes n USING (npi);
 
-CREATE TEMP TABLE official_match AS
-WITH matches AS (
-    SELECT t.facility_id, o.category, o.address_key = t.address_key AS same_address
+CREATE TEMP TABLE official_matches AS
+    SELECT t.facility_id, o.category, o.address_key = t.address_key AS same_address, o.phone
     FROM typed t
     JOIN official_facilities o ON o.npi = t.npi
     UNION ALL
     -- Some lists have no NPIs. Those need the same type and address, and a name in common,
     -- because a neighbor in the same building can be a different company. Dialysis centers
     -- are the exception: they rarely share an address, and chains use many names.
-    SELECT t.facility_id, o.category, true
+    SELECT t.facility_id, o.category, true, o.phone
     FROM typed t
     JOIN official_facilities o
         ON o.category = t.registry_category AND o.address_key = t.address_key
@@ -54,11 +53,85 @@ WITH matches AS (
                 o.category <> 'Laboratory'
                 AND list_has_any(name_words(o.name, t.city), name_words(t.facility_name, t.city))
             )
-        )
-)
+        );
+
+CREATE TEMP TABLE official_match AS
 SELECT facility_id, min(category) AS category, bool_or(same_address) AS same_address
-FROM matches
+FROM official_matches
 GROUP BY facility_id;
+
+-- Insurers, the official lists and the registry each get one vote on the phone number. A central
+-- number (toll-free, or used at five or more addresses) gets no votes from insurers, because
+-- they often list a company's office for all of its locations.
+CREATE TEMP TABLE phone_votes AS
+WITH central AS (
+    SELECT phone
+    FROM insurer_phones
+    JOIN facility_base USING (facility_id)
+    GROUP BY phone
+    HAVING is_toll_free(phone) OR count(DISTINCT address_key) >= 5
+),
+votes AS (
+    SELECT facility_id, phone, insurers, listings, 0 AS official, 0 AS registry FROM insurer_phones
+    UNION ALL
+    SELECT DISTINCT facility_id, clean_phone(phone), 0, 0, 1, 0 FROM official_matches WHERE same_address
+    UNION ALL
+    -- The registry has one phone, which belongs to the first address.
+    SELECT t.facility_id, clean_phone(n.phone), 0, 0, 0, 1
+    FROM typed t
+    JOIN nppes n USING (npi)
+    WHERE address_key(n.places[1].address, n.places[1].zip) = t.address_key
+)
+SELECT
+    facility_id,
+    phone,
+    sum(insurers) AS insurers,
+    sum(listings) AS listings,
+    sum(official) AS official,
+    sum(official) + sum(registry) AS outside,
+    if(phone IN (SELECT phone FROM central), 0, sum(insurers)) + sum(official) + sum(registry) AS votes
+FROM votes
+WHERE phone IS NOT NULL
+GROUP BY facility_id, phone;
+
+CREATE TEMP TABLE phones AS
+WITH ranked AS (
+    SELECT
+        *,
+        row_number() OVER (
+            PARTITION BY facility_id ORDER BY votes DESC, insurers DESC, official DESC, listings DESC, phone
+        ) AS place
+    FROM phone_votes
+),
+best AS (
+    SELECT * FROM ranked WHERE place = 1
+),
+-- What the other side says: the official or registry number, or else the insurers' number.
+other AS (
+    SELECT
+        facility_id,
+        arg_max(phone, (official, votes, phone)) FILTER (outside > 0) AS outside_phone,
+        arg_max(phone, (insurers, listings, phone)) FILTER (insurers > 0) AS insurer_phone
+    FROM ranked
+    WHERE place > 1
+    GROUP BY facility_id
+)
+SELECT
+    b.facility_id,
+    b.phone,
+    CASE
+        WHEN b.outside = 0 THEN o.outside_phone
+        WHEN b.insurers = 0 THEN o.insurer_phone
+    END AS other_phone,
+    CASE
+        WHEN b.outside > 0 AND b.insurers + b.outside > 1 THEN 'Confirmed'
+        WHEN b.insurers > 1 AND b.votes > 0 THEN 'Insurers agree'
+        WHEN b.outside = 0 AND o.outside_phone IS NOT NULL THEN 'Sources disagree'
+        WHEN b.official > 0 THEN 'Official list only'
+        ELSE 'One source'
+    END AS phone_check
+FROM best b
+LEFT JOIN other o USING (facility_id);
 
 -- Medicare has the same type of place at this address, but under another NPI. Often the
 -- facility changed owners and the insurer still lists the old one. Home health and hospice are
@@ -111,6 +184,8 @@ SELECT
     state,
     zip,
     phone,
+    other_phone,
+    coalesce(phone_check, 'No phone') AS phone_check,
     insurers_listing,
     last_updated,
     registry_name,
@@ -156,7 +231,8 @@ SELECT
         WHEN in_directory THEN 'Listed by the insurer'
         ELSE 'Contract only'
     END AS aca_evidence
-FROM checked;
+FROM checked
+LEFT JOIN phones USING (facility_id);
 
 CREATE TABLE issuers AS
 WITH files AS (

@@ -75,6 +75,24 @@ only says whether the facility and its address are real.
 - Most hospital files describe 2026 contracts.
 - Some Blue Cross matches rest on its Neighborhood network, which employers may use too.
 
+## Phone numbers
+
+Insurers often list a wrong number or a company's central office. So the insurers, the official
+lists and the NPI registry each get a vote, and `phone` is the number with the most votes. A
+toll-free number, or one used at five or more addresses in the state, gets no votes from insurers.
+When the insurers and the other sources differ, `other_phone` keeps the number that was not chosen.
+
+| `phone_check` | Meaning |
+|---|---|
+| Confirmed | An official list or the registry agrees with another source |
+| Insurers agree | Two or more insurers give it, but no official list or registry does |
+| Official list only | From Medicare or HRSA. The insurers give none, or only a central number |
+| Sources disagree | One insurer says this, and an official list or the registry says another |
+| One source | Nothing to compare it with |
+| No phone | No usable number anywhere |
+
+Medicare's surgery center list has no phone numbers, so those rely on the registry.
+
 ## Tables
 
 | Table | One row is |

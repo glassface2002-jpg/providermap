@@ -62,6 +62,14 @@ CREATE MACRO name_words(name, city) AS
 CREATE MACRO is_po_box(address) AS
     regexp_matches(upper(address), '^\W*(P\W*O\W*(BOX|DRAWER)|POST OFFICE BOX)\b');
 
+-- Ten digits, without the leading 1. Made-up numbers like 999-999-9999 become blank.
+CREATE MACRO clean_phone(phone) AS
+    nullif(nullif(regexp_extract(
+        regexp_replace(phone, '[^0-9]', '', 'g'), '^1?([2-9][0-9]{9})$', 1
+    ), ''), '9999999999');
+
+CREATE MACRO is_toll_free(phone) AS left(phone, 3) IN ('800', '833', '844', '855', '866', '877', '888');
+
 -- ---------------------------------------------------------------- source tables
 
 CREATE TABLE plans AS
@@ -195,7 +203,6 @@ SELECT
     mode(city) AS city,
     any_value(state) AS state,
     any_value(zip) AS zip,
-    mode(phone) AS phone,
     mode(insurer_type) AS insurer_type,
     address_key(mode(address), any_value(zip)) AS address_key,
     any_value(insurers_listing) AS insurers_listing,
@@ -212,6 +219,18 @@ JOIN (
 ) USING (facility_id)
 WHERE outcome = 'Kept' AND (source = 'Directory' OR NOT has_directory)
 GROUP BY facility_id;
+
+-- Every phone number the insurers give for a facility, and how many insurers give it.
+CREATE TEMP TABLE insurer_phones AS
+SELECT
+    facility_id,
+    clean_phone(l.phone) AS phone,
+    count(DISTINCT p.issuer_name) AS insurers,
+    count(*) AS listings
+FROM sorted_listings l
+JOIN plans p USING (plan_id)
+WHERE outcome = 'Kept' AND source = 'Directory' AND clean_phone(l.phone) IS NOT NULL
+GROUP BY ALL;
 
 CREATE TABLE facility_plans AS
 SELECT

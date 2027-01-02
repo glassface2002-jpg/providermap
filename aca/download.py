@@ -40,6 +40,13 @@ ENROLLMENT_LISTS = {
     "Health center": "Federally Qualified Health Center Enrollments",
     "Rural health clinic": "Rural Health Clinic Enrollments",
 }
+# The enrollment lists mostly leave out the phone. These Medicare lists have it, under the same CCN.
+PHONE_LISTS = {
+    "Hospital": ("xubh-q36u", "Facility ID"),
+    "Nursing facility": ("4pq5-n9py", "CMS Certification Number (CCN)"),
+    "Home health": ("6jpm-sxkc", "CMS Certification Number (CCN)"),
+    "Hospice": ("yc9t-dgbk", "CMS Certification Number (CCN)"),
+}
 SURGERY_CENTERS_ID = "4jcv-atw7"
 DIALYSIS_ID = "23ew-n7w9"
 SUPPLIERS_ID = "ct36-nrcq"
@@ -401,8 +408,18 @@ def read_csv_url(client: httpx.Client, url: str) -> list[dict[str, str]]:
 def download_official_lists(client: httpx.Client, folders: dict[str, Path]) -> None:
     """Medicare's own facility lists, used to confirm that a listed place is real."""
     rows: list[dict[str, Any]] = []
+
+    def provider_data(dataset_id: str, state_column: str = "State") -> list[dict[str, str]]:
+        meta = client.get(CMS_DATASET_URL.format(dataset_id=dataset_id)).raise_for_status().json()
+        found = read_csv_url(client, meta["distribution"][0]["downloadURL"])
+        return [r for r in found if r[state_column] in folders]
+
     catalog = client.get(CMS_CATALOG_URL).raise_for_status().json()["dataset"]
     for category, title in ENROLLMENT_LISTS.items():
+        phones = {}
+        if category in PHONE_LISTS:
+            dataset_id, ccn = PHONE_LISTS[category]
+            phones = {r[ccn]: r["Telephone Number"] for r in provider_data(dataset_id)}
         for row in read_csv_url(client, latest_enrollment_url(catalog, title)):
             if row["STATE"] in folders:
                 rows.append(
@@ -415,13 +432,9 @@ def download_official_lists(client: httpx.Client, folders: dict[str, Path]) -> N
                         "address": row["ADDRESS LINE 1"],
                         "city": row["CITY"],
                         "zip": row["ZIP CODE"][:5],
+                        "phone": row.get("TELEPHONE NUMBER") or phones.get(row["CCN"]),
                     }
                 )
-
-    def provider_data(dataset_id: str, state_column: str = "State") -> list[dict[str, str]]:
-        meta = client.get(CMS_DATASET_URL.format(dataset_id=dataset_id)).raise_for_status().json()
-        found = read_csv_url(client, meta["distribution"][0]["downloadURL"])
-        return [r for r in found if r[state_column] in folders]
 
     centers = provider_data(SURGERY_CENTERS_ID)
     newest = max(r["Year"] for r in centers)
@@ -448,6 +461,7 @@ def download_official_lists(client: httpx.Client, folders: dict[str, Path]) -> N
                 "address": row["Address Line 1"],
                 "city": row["City/Town"],
                 "zip": row["ZIP Code"][:5],
+                "phone": row["Telephone Number"],
             }
         )
     # The lists below have no usable NPI, so they are matched on address and name instead.
@@ -462,6 +476,7 @@ def download_official_lists(client: httpx.Client, folders: dict[str, Path]) -> N
                     "address": row["practiceaddress1"],
                     "city": row["practicecity"],
                     "zip": row["practicezip9code"][:5],
+                    "phone": row["telephonenumber"],
                 }
             )
     for row in read_csv_url(client, latest_enrollment_url(catalog, LABS_TITLE)):
@@ -475,6 +490,7 @@ def download_official_lists(client: httpx.Client, folders: dict[str, Path]) -> N
                     "address": row["ST_ADR"],
                     "city": row["CITY_NAME"],
                     "zip": row["ZIP_CD"][:5],
+                    "phone": row["PHNE_NUM"],
                 }
             )
     for row in read_csv_url(client, HEALTH_CENTERS_URL):
@@ -488,10 +504,11 @@ def download_official_lists(client: httpx.Client, folders: dict[str, Path]) -> N
                     "address": row["Site Address"],
                     "city": row["Site City"],
                     "zip": row["Site Postal Code"][:5],
+                    "phone": row["Site Telephone Number"],
                 }
             )
 
-    columns = ["category", "ccn", "npi", "name", "address", "city", "zip"]
+    columns = ["category", "ccn", "npi", "name", "address", "city", "zip", "phone"]
     for state, raw in folders.items():
         write_csv(raw / "official.csv", [r for r in rows if r["state"] == state], columns)
 
