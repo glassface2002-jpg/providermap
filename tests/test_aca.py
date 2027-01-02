@@ -13,7 +13,7 @@ import pytest
 
 duckdb = pytest.importorskip("duckdb")
 
-from aca import download, price_files, state_exchanges  # noqa: E402
+from aca import download, hospital_files, price_files, state_exchanges  # noqa: E402
 from aca.run import build, combine  # noqa: E402
 
 PLAN = "11111AZ0010001"
@@ -692,3 +692,106 @@ def test_an_address_without_letters_or_digits_is_left_out(tmp_path):
 def test_which_network_is_read(file, issuer, network, wanted):
     plan = {"issuer_id": issuer, "network_id": network}
     assert price_files.network_name(f"https://x/{file}.json.gz?sig=1", plan) == wanted
+
+
+TALL = """hospital_name,last_updated_on,type_2_npi
+Big Hospital,2026-09-01,1000000001
+description,payer_name,plan_name,standard_charge|negotiated_dollar,notes
+"Visit, long",Blue Plan,Exchange,120.50,"two
+lines"
+Visit,Oscar,Exchange,,no price
+Visit,Blue Plan,PPO,99,
+"""
+WIDE = """hospital_name,last_updated_on
+Big Hospital,2026-09-01
+description,standard_charge|gross,standard_charge|Blue Plan|Exchange|negotiated_dollar,standard_charge|Oscar|Exchange|negotiated_dollar,standard_charge|Blue Plan|PPO|negotiated_percentage
+Visit,200,,,50
+Visit,200,120.50,,50
+"""
+JSON = """{"hospital_name": "Big Hospital", "standard_charge_information": [{"payers_information": [
+{"payer_name": "Blue Plan", "plan_name": "Exchange", "standard_charge_dollar": 120.5},
+{"plan_name": "PPO", "payer_name": "Blue Plan", "standard_charge_dollar": 99}]}]}"""
+
+
+@pytest.mark.parametrize("size", [70, 100_000])
+@pytest.mark.parametrize("text", [TALL, WIDE, JSON])
+def test_hospital_files_in_every_layout(text, size):
+    chunks = [text[i : i + size] for i in range(0, len(text), size)]
+    found = set(hospital_files.read_plans(chunks))
+    assert found == {("Blue Plan", "Exchange"), ("Blue Plan", "PPO")}
+
+
+@pytest.mark.parametrize(
+    "payer, plan, issuer",
+    [
+        ("BCBS", "Focus Exchange", "53901"),
+        ("Blue Cross Blue Shield of Arizona", "BXBSAZ Neighborhood", "53901"),
+        ("Health Choice Arizona, Inc.", "ACA Health Plan", "53901"),
+        ("UHC HIX", "UHC HIX", "40702"),
+        ("Ambetter Marketplace", "Ambetter Marketplace", "91450"),
+        ("Health Choice Arizona", "AHCCCS", None),  # Medicaid
+        ("Ambetter", "Medicare Advantage", None),
+        ("BCBS", "All Commercial Plans", None),
+        ("Oscar Health Plan", "Commercial", None),
+        ("AETNA EXCHANGE", "AETZ", None),  # does not sell here
+    ],
+)
+def test_only_clear_marketplace_wording_counts(payer, plan, issuer):
+    assert hospital_files.marketplace_insurer("AZ", payer, plan) == issuer
+
+
+def test_hospital_index_links():
+    text = (
+        "location-name: A\nmrf-url: https://x/a.csv\n\nlocation-name: B\nMRF-URL: https://x/a.csv\n"
+    )
+    assert hospital_files.file_links(text) == ["https://x/a.csv"]
+
+
+def test_evidence_for_the_marketplace_plan(tmp_path):
+    con = build_database(
+        tmp_path,
+        [
+            listing(HOSPITAL, "100 N Main St"),
+            listing(HOSPITAL, "77 Therapy Rd"),
+            listing(CLINIC, "200 S Elm Rd"),
+        ],
+        [
+            registry(HOSPITAL, "100 N MAIN ST", "282N00000X"),
+            registry(CLINIC, "200 S ELM RD", "261Q00000X"),
+            registry(PRICED, "5 OAK ST", "282N00000X", state="AZ", city="PHOENIX"),
+        ],
+        **{
+            "price_plans.csv": "issuer_id,plan_id,url,last_updated_on\n"
+            "22222,22222AZ0010001,p,2026-12-01\n",
+            "price_npis.csv": f"url,npi\np,{PRICED}\n",
+            "hospital_plans.csv": "npi,issuer_id,hospital_wording,file_date,url\n"
+            f"{HOSPITAL},11111,Good | Exchange,2026-09-01,h\n"
+            f"{CLINIC},22222,Blocked | Exchange,2026-09-01,h\n"  # not the insurer that lists it
+            f"{PRICED},22222,Blocked | Exchange,2026-09-01,h\n",
+        },
+    )
+    rows = con.execute("SELECT npi, address, aca_evidence FROM facilities").fetchall()
+    assert {(npi, address[:3]): evidence for npi, address, evidence in rows} == {
+        (HOSPITAL, "100"): "Confirmed by both sides",
+        (HOSPITAL, "77 "): "Listed by the insurer",
+        (CLINIC, "200"): "Listed by the insurer",
+        (PRICED, "5 O"): "Contract only",
+    }
+
+
+@pytest.mark.parametrize("name", ["BANK OF AMERICA", "PRIMARY/CORRESPONDENCE/REMIT", " "])
+def test_a_payment_name_is_replaced_by_the_registered_name(tmp_path, name):
+    con = build_database(
+        tmp_path,
+        [listing(CLINIC, "200 S Elm Rd", facility_name=name)],
+        [registry(CLINIC, "200 S ELM RD", "261Q00000X")],
+    )
+    assert con.execute("SELECT facility_name FROM facilities").fetchall() == [("REGISTERED NAME",)]
+
+
+@pytest.mark.parametrize("address", ["PO Box 12", "P.O. BOX 12", "Post Office Box 12"])
+def test_a_po_box_is_not_a_confirmed_address(tmp_path, address):
+    con = build_database(
+        tmp_path, [listing(HOSPITAL, address)], [registry(HOSPITAL, "PO BOX 12", "282N00000X")]
+    )
+    assert ratings(con)[HOSPITAL] == ("Medium", "On an official list, address is a PO box")

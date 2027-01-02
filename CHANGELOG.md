@@ -12,7 +12,9 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - **ACA marketplace facility database** (`aca/`): which facilities insurers list for marketplace
   plans in 41 states and DC, 2027. Its own DuckDB database, with five quality checks and a
   High / Medium / Low rating for every facility. Price files fill in for insurers whose
-  directories cannot be downloaded. See `aca/README.md`.
+  directories cannot be downloaded. `aca_evidence` says what connects each facility to a
+  marketplace plan; Arizona hospitals are also checked against their own price files.
+  See `aca/README.md`.
 - **Click a dot to see who the providers are (private lookup).** `build-map-data
   --private-out DIR` also writes `providers_private.parquet` (name, credentials, specialty,
   NPI, practice site, placed at the same points as the public map). That file never goes in

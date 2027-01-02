@@ -9,6 +9,7 @@ pip install -e ".[aca]"
 python -m aca.run AZ 2027                # one state: download, build, report
 python -m aca.run ALL 2027               # all 41 states and DC
 python -m aca.run ALL 2027 --step checks # refresh the official lists, price files and registry only
+python -m aca.run AZ 2027 --step hospitals # reread the hospitals' own price files
 python -m aca.run ALL 2027 --step build  # rebuild from the files already downloaded
 ```
 
@@ -30,7 +31,10 @@ failed, the insurer shows as `Partial`: run that state again.
 4. **Checks:** every facility is compared with the national NPI registry and with government lists
    of hospitals, nursing homes, pharmacies, medical suppliers, labs, health centers and more.
 
-`download.py` and `price_files.py` do the downloading, `build.sql` makes the tables, `checks.sql` does the checks.
+5. **Hospitals' side:** hospitals must publish their prices by insurer and plan.
+   `hospital_files.py` looks for the insurer's marketplace plan there. Only Arizona so far.
+
+`download.py`, `price_files.py` and `hospital_files.py` do the downloading, `build.sql` makes the tables, `checks.sql` does the checks.
 
 ## The five checks
 
@@ -52,6 +56,25 @@ failed, the insurer shows as `Partial`: run that state again.
 same type of place at the same address, `official_name_at_address` shows Medicare's name for it.
 That can be an old owner the insurer never updated, or a second NPI for the same place.
 
+## ACA evidence
+
+The ACA does not certify facilities, and no government list says which ones take marketplace
+plans. `aca_evidence` says what connects a facility to one. It is separate from the rating, which
+only says whether the facility and its address are real.
+
+| Evidence | Meaning |
+|---|---|
+| Confirmed by both sides | The insurer's directory lists the hospital, and the hospital's own price file names that insurer's marketplace plan or network |
+| Listed by the insurer | In the insurer's directory under a marketplace plan |
+| Contract only | Only in an insurer's price file |
+
+- Only Arizona hospitals have been checked. Add websites to `hospital_sites.csv` and insurer names
+  to `INSURERS` in `hospital_files.py` for other states.
+- Not confirmed does not mean out of network. Many hospitals only write "All commercial plans",
+  some have no readable file, and other types of facility do not publish one.
+- Most hospital files describe 2026 contracts.
+- Some Blue Cross matches rest on its Neighborhood network, which employers may use too.
+
 ## Tables
 
 | Table | One row is |
@@ -60,6 +83,7 @@ That can be an old owner the insurer never updated, or a second NPI for the same
 | `facility_plans` | A facility listed under a plan |
 | `plans` | A marketplace medical plan |
 | `issuers` | An insurer, and whether its directory could be loaded |
+| `hospital_plans` | A marketplace insurer that a hospital names in its own price file |
 | `quality_log` | A count of what was left out or merged, and why |
 | `source_files` | A file that was read, skipped or refused |
 | `official_facilities`, `nppes` | The outside sources used for checking |

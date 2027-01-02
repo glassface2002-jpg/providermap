@@ -59,6 +59,9 @@ CREATE MACRO name_words(name, city) AS
         lambda w: left(w, 5)
     );
 
+CREATE MACRO is_po_box(address) AS
+    regexp_matches(upper(address), '^\W*(P\W*O\W*(BOX|DRAWER)|POST OFFICE BOX)\b');
+
 -- ---------------------------------------------------------------- source tables
 
 CREATE TABLE plans AS
@@ -77,6 +80,11 @@ FROM read_csv([getvariable('raw') || '/source_files.csv', getvariable('raw') || 
 CREATE TABLE official_facilities AS
 SELECT *, address_key(address, zip) AS address_key
 FROM read_csv(getvariable('raw') || '/official.csv', all_varchar = true, quote = '"', escape = '"');
+
+-- Marketplace plans that hospitals name in their own price files.
+CREATE TABLE hospital_plans AS
+SELECT *
+FROM read_csv(getvariable('raw') || '/hospital_plans.csv', all_varchar = true, header = true, quote = '"', escape = '"');
 
 CREATE TABLE nppes AS
 SELECT *
@@ -117,7 +125,7 @@ SELECT
     issuer_id,
     npi,
     -- Some insurers publish an apostrophe as the text \u0027.
-    trim(replace(replace(facility_name, '\u0027', ''''), '\u0026', '&')) AS facility_name,
+    nullif(trim(replace(replace(facility_name, '\u0027', ''''), '\u0026', '&')), '') AS facility_name,
     array_to_string(facility_types, ', ') AS insurer_type,
     try_cast(left(last_updated_on, 10) AS DATE) AS last_updated,
     trim(a.address) AS address,
@@ -180,7 +188,9 @@ SELECT
     facility_id,
     bool_or(source = 'Directory') AS in_directory,
     any_value(npi) AS npi,
-    mode(facility_name) AS facility_name,
+    -- A few names are where payments go, not the facility: Walmart as BANK OF AMERICA.
+    mode(facility_name) FILTER (NOT regexp_matches(upper(facility_name), '^BANK OF AMERICA|/REMIT$'))
+        AS facility_name,
     mode(address) AS address,
     mode(city) AS city,
     any_value(state) AS state,

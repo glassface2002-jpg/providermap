@@ -3,6 +3,7 @@
     python -m aca.run AZ 2027               # download, build and report
     python -m aca.run TX FL 2027            # several states, each insurer file is read once
     python -m aca.run ALL 2027              # every state we have a source for
+    python -m aca.run AZ 2027 --step hospitals # reread the hospitals' own price files
     python -m aca.run ALL 2027 --step build # rebuild from files already downloaded
 """
 
@@ -16,7 +17,7 @@ from pathlib import Path
 
 import duckdb
 
-from . import download, price_files, state_exchanges
+from . import download, hospital_files, price_files, state_exchanges
 
 HERE = Path(__file__).parent
 DATA = HERE.parent / "database" / "aca"
@@ -41,6 +42,8 @@ def build(raw: Path, database: Path, state: str, year: int, as_of: date) -> None
     """Build into a temporary file, check it, then swap it in."""
     draft = database.with_suffix(".draft")
     draft.unlink(missing_ok=True)
+    if not (raw / "hospital_plans.csv").exists():  # most states have not been checked yet
+        download.write_csv(raw / "hospital_plans.csv", [], hospital_files.COLUMNS)
     con = duckdb.connect(str(draft))
     try:
         con.execute("SET threads = 2")  # three states build at once, so leave the computer usable
@@ -81,7 +84,14 @@ def combine(databases: dict[str, Path], target: Path) -> None:
     con = duckdb.connect(str(draft))
     for number, (state, path) in enumerate(databases.items()):
         con.execute(f"ATTACH '{path.as_posix()}' AS one_state (READ_ONLY)")
-        for table in ("facilities", "facility_plans", "plans", "issuers", "quality_log"):
+        for table in (
+            "facilities",
+            "facility_plans",
+            "plans",
+            "issuers",
+            "hospital_plans",
+            "quality_log",
+        ):
             columns = "*" if table == "facilities" else f"'{state}' AS state, *"
             start = f"CREATE TABLE {table} AS" if number == 0 else f"INSERT INTO {table}"
             con.execute(f"{start} SELECT {columns} FROM one_state.{table}")
@@ -98,6 +108,7 @@ def report(database: Path) -> None:
     for title, sql in {
         "Insurers": "SELECT * EXCLUDE (index_url) FROM issuers ORDER BY status, plans DESC",
         "Facilities by rating": "SELECT rating, rating_reason, count(*) AS facilities FROM facilities GROUP BY ALL ORDER BY 1, 3 DESC",
+        "Evidence for the ACA plans": "SELECT aca_evidence, count(*) AS facilities FROM facilities GROUP BY 1 ORDER BY 2 DESC",
         "Facilities by category": """
             SELECT category, count(*) AS facilities, count(*) FILTER (rating = 'High') AS high,
                 count(*) FILTER (rating = 'Medium') AS medium, count(*) FILTER (rating = 'Low') AS low
@@ -149,7 +160,9 @@ def main() -> None:
     parser.add_argument("states", nargs="+", type=str.upper, help="like AZ, or ALL")
     parser.add_argument("year", type=int)
     parser.add_argument(
-        "--step", choices=["all", "download", "checks", "build", "report"], default="all"
+        "--step",
+        choices=["all", "download", "checks", "hospitals", "build", "report"],
+        default="all",
     )
     args = parser.parse_args()
 
@@ -160,6 +173,9 @@ def main() -> None:
         download_states(states, args.year)
     if args.step == "checks":
         download_checks({s: DATA / f"{s}_{args.year}" for s in states}, args.year)
+    if args.step in ("all", "download", "hospitals"):
+        print("Hospital price files", flush=True)
+        hospital_files.download_hospital_files({s: DATA / f"{s}_{args.year}" for s in states})
     if args.step in ("all", "build"):
         with ProcessPoolExecutor(min(3, len(states))) as processes:
             problems = [
@@ -169,7 +185,7 @@ def main() -> None:
         combine({s: path for s, path in built.items() if path.exists()}, everything)
         if problems:
             raise SystemExit("\n".join(problems))
-    if args.step not in ("download", "checks"):
+    if args.step in ("all", "build", "report"):
         report(database_path(states[0], args.year) if len(states) == 1 else everything)
 
 

@@ -80,21 +80,31 @@ SELECT
     x.official_name AS official_name_at_address,
     coalesce(m.category, t.registry_category) IN (SELECT category FROM official_facilities)
         AS has_official_list,
-    coalesce(m.same_address, false)
+    NOT is_po_box(t.address) AND (
+        coalesce(m.same_address, false)
         OR coalesce(list_contains(
             list_transform(t.places, lambda x: address_key(x.address, x.zip)), t.address_key
-        ), false) AS address_agrees,
+        ), false)
+    ) AS address_agrees,
     coalesce(t.last_updated BETWEEN getvariable('as_of') - 90 AND getvariable('as_of'), false)
         AS fresh
 FROM typed t
 LEFT JOIN official_match m USING (facility_id)
 LEFT JOIN other_npi_at_address x USING (facility_id);
 
+-- The insurer's directory lists the hospital, and the hospital names that insurer's marketplace plan.
+CREATE TEMP TABLE confirmed AS
+SELECT DISTINCT facility_id
+FROM facility_plans
+JOIN facility_base USING (facility_id)
+JOIN hospital_plans USING (npi, issuer_id)
+WHERE source = 'Directory';
+
 CREATE TABLE facilities AS
 SELECT
     facility_id,
     npi,
-    facility_name,
+    coalesce(facility_name, registry_name) AS facility_name,
     category,
     address,
     city,
@@ -129,6 +139,7 @@ SELECT
             THEN 'Only in a price file, but on an official list'
         WHEN NOT in_directory THEN 'Only in a price file, which gives no location'
         WHEN on_official_list AND address_agrees THEN 'Passed every check'
+        WHEN on_official_list AND is_po_box(address) THEN 'On an official list, address is a PO box'
         WHEN on_official_list THEN 'On an official list, address differs'
         WHEN official_name_at_address IS NOT NULL
             THEN 'Medicare has a different NPI here, maybe a new owner'
@@ -136,7 +147,15 @@ SELECT
         WHEN address_agrees THEN 'Address agrees, no official list for this type'
         WHEN insurers_listing > 1 THEN 'Address unconfirmed, but several insurers list it'
         ELSE 'Address unconfirmed'
-    END AS rating_reason
+    END AS rating_reason,
+    -- What connects it to a marketplace plan. This is separate from the rating.
+    CASE
+        -- A hospital's clinics share its NPI, so only an address that belongs to the NPI counts.
+        WHEN address_agrees AND facility_id IN (SELECT facility_id FROM confirmed)
+            THEN 'Confirmed by both sides'
+        WHEN in_directory THEN 'Listed by the insurer'
+        ELSE 'Contract only'
+    END AS aca_evidence
 FROM checked;
 
 CREATE TABLE issuers AS
