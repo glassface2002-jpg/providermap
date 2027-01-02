@@ -56,6 +56,11 @@ failed, the insurer shows as `Partial`: run that state again.
 same type of place at the same address, `official_name_at_address` shows Medicare's name for it.
 That can be an old owner the insurer never updated, or a second NPI for the same place.
 
+Some insurers list every NPI of a chain at every one of its addresses. When the company's own NPI for
+an address is listed there too, the others drop to Medium. When it is not, the facility stays High,
+because the place is real, and `rating_reason` says the NPI is registered at another address. Many
+companies use one NPI for all of their locations.
+
 ## ACA evidence
 
 The ACA does not certify facilities, and no government list says which ones take marketplace

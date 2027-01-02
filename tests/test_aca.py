@@ -797,6 +797,73 @@ def test_a_po_box_is_not_a_confirmed_address(tmp_path, address):
     assert ratings(con)[HOSPITAL] == ("Medium", "On an official list, address is a PO box")
 
 
+def chain(tmp_path, listings: list[dict], *extra: dict) -> dict:
+    """Two dialysis centers of one company, and what each listing is rated."""
+    con = build_database(
+        tmp_path,
+        listings,
+        [
+            registry(CLINIC, "7 E OAK AVE", "261QE0700X", name="DESERT KIDNEY LLC"),
+            registry(HOSPITAL, "9 W PINE RD", "261QE0700X", name="DESERT KIDNEY LLC"),
+            *extra,
+        ],
+        **{
+            "official.csv": "category,ccn,npi,name,address,city,zip,phone\n"
+            "Dialysis,032500,,DESERT KIDNEY OAK,7 E OAK AVE,PHOENIX,85001,\n"
+            "Dialysis,032501,,DESERT KIDNEY PINE,9 W PINE RD,PHOENIX,85001,\n"
+        },
+    )
+    rows = con.execute("SELECT npi, address, rating, rating_reason FROM facilities").fetchall()
+    return {(npi, address): (rating, reason) for npi, address, rating, reason in rows}
+
+
+OAK, PINE = "7 E Oak Ave", "9 W Pine Rd"
+PASSED = ("High", "Passed every check")
+ELSEWHERE = ("High", "Passed every check, but the NPI is registered at another address")
+
+
+def test_a_chain_listed_at_every_address_keeps_only_its_own(tmp_path):
+    sister = ("Medium", "NPI belongs to another location of the same company")
+    assert chain(
+        tmp_path, [listing(npi, place) for npi in (CLINIC, HOSPITAL) for place in (OAK, PINE)]
+    ) == {
+        (CLINIC, OAK): PASSED,
+        (CLINIC, PINE): sister,
+        (HOSPITAL, OAK): sister,
+        (HOSPITAL, PINE): PASSED,
+    }
+
+
+def test_one_npi_for_every_location_stays_high(tmp_path):
+    found = chain(tmp_path, [listing(CLINIC, OAK), listing(CLINIC, PINE)])
+    assert found == {(CLINIC, OAK): PASSED, (CLINIC, PINE): ELSEWHERE}
+
+
+def test_an_outdated_listing_does_not_replace_the_current_one(tmp_path):
+    old = listing(HOSPITAL, PINE, last_updated_on="2026-01-01")
+    found = chain(tmp_path, [listing(CLINIC, OAK), listing(CLINIC, PINE), old])
+    assert found[CLINIC, PINE] == ELSEWHERE
+
+
+def test_an_npi_listed_only_here_may_have_moved(tmp_path):
+    found = chain(tmp_path, [listing(HOSPITAL, PINE), listing(CLINIC, PINE)])
+    assert found[CLINIC, PINE] == ELSEWHERE
+
+
+def test_another_company_at_the_address_is_not_a_sister_location(tmp_path):
+    other = registry(PRICED, "9 W PINE RD", "261QE0700X", name="VALLEY RENAL LLC")
+    found = chain(
+        tmp_path,
+        [
+            listing(CLINIC, OAK, facility_name="Desert Kidney"),
+            listing(CLINIC, PINE, facility_name="Desert Kidney"),
+            listing(PRICED, PINE, facility_name="Valley Renal"),
+        ],
+        other,
+    )
+    assert found[CLINIC, PINE] == ELSEWHERE
+
+
 def phones(tmp_path, insurers: dict[str, str], medicare: str, registered: str, filler: int = 0):
     """The phone chosen for the hospital when these sources each give a number."""
     names = {"11111": "Good Insurer", "22222": "Blocked Insurer", "33333": "Third Insurer"}

@@ -32,14 +32,16 @@ FROM facility_base f
 LEFT JOIN nppes n USING (npi);
 
 CREATE TEMP TABLE official_matches AS
-    SELECT t.facility_id, o.category, o.address_key = t.address_key AS same_address, o.phone
+    SELECT
+        t.facility_id, o.category, o.address_key = t.address_key AS same_address, o.phone,
+        true AS by_npi
     FROM typed t
     JOIN official_facilities o ON o.npi = t.npi
     UNION ALL
     -- Some lists have no NPIs. Those need the same type and address, and a name in common,
     -- because a neighbor in the same building can be a different company. Dialysis centers
     -- are the exception: they rarely share an address, and chains use many names.
-    SELECT t.facility_id, o.category, true, o.phone
+    SELECT t.facility_id, o.category, true, o.phone, false
     FROM typed t
     JOIN official_facilities o
         ON o.category = t.registry_category AND o.address_key = t.address_key
@@ -56,7 +58,11 @@ CREATE TEMP TABLE official_matches AS
         );
 
 CREATE TEMP TABLE official_match AS
-SELECT facility_id, min(category) AS category, bool_or(same_address) AS same_address
+SELECT
+    facility_id,
+    min(category) AS category,
+    bool_or(same_address) AS same_address,
+    bool_or(same_address AND by_npi) AS same_npi
 FROM official_matches
 GROUP BY facility_id;
 
@@ -153,17 +159,30 @@ SELECT
     x.official_name AS official_name_at_address,
     coalesce(m.category, t.registry_category) IN (SELECT category FROM official_facilities)
         AS has_official_list,
-    NOT is_po_box(t.address) AND (
-        coalesce(m.same_address, false)
-        OR coalesce(list_contains(
-            list_transform(t.places, lambda x: address_key(x.address, x.zip)), t.address_key
-        ), false)
-    ) AS address_agrees,
+    -- The registry or an official list has this exact NPI at this address.
+    coalesce(m.same_npi, false) OR coalesce(list_contains(
+        list_transform(t.places, lambda x: address_key(x.address, x.zip)), t.address_key
+    ), false) AS npi_agrees,
+    NOT is_po_box(t.address) AND (coalesce(m.same_address, false) OR npi_agrees) AS address_agrees,
     coalesce(t.last_updated BETWEEN getvariable('as_of') - 90 AND getvariable('as_of'), false)
         AS fresh
 FROM typed t
 LEFT JOIN official_match m USING (facility_id)
 LEFT JOIN other_npi_at_address x USING (facility_id);
+
+-- Some insurers list every NPI of a chain at every one of its addresses. An NPI that is listed at
+-- several addresses does not belong to this one if the company's own NPI for it is listed here too.
+CREATE TEMP TABLE sister_locations AS
+SELECT DISTINCT a.facility_id
+FROM checked a
+JOIN checked b ON b.address_key = a.address_key AND b.category = a.category AND b.npi <> a.npi
+WHERE NOT a.npi_agrees
+    AND a.npi IN (SELECT npi FROM checked GROUP BY npi HAVING count(*) > 1)
+    AND b.npi_agrees AND b.real_npi AND b.fresh AND b.in_directory
+    AND (
+        list_has_any(name_words(a.registry_name, a.city), name_words(b.registry_name, b.city))
+        OR list_has_any(name_words(a.facility_name, a.city), name_words(b.facility_name, b.city))
+    );
 
 -- The insurer's directory lists the hospital, and the hospital names that insurer's marketplace plan.
 CREATE TEMP TABLE confirmed AS
@@ -196,12 +215,14 @@ SELECT
     on_official_list,
     has_official_list,
     address_agrees,
+    npi_agrees,
     fresh,
     in_directory,
     CASE
         WHEN NOT real_npi OR NOT fresh THEN 'Low'
         WHEN NOT in_directory AND on_official_list THEN 'Medium'
         WHEN NOT in_directory THEN 'Low'
+        WHEN facility_id IN (FROM sister_locations) AND on_official_list THEN 'Medium'
         WHEN on_official_list AND address_agrees THEN 'High'
         WHEN on_official_list OR address_agrees OR official_name_at_address IS NOT NULL
             THEN 'Medium'
@@ -213,6 +234,10 @@ SELECT
         WHEN NOT in_directory AND on_official_list
             THEN 'Only in a price file, but on an official list'
         WHEN NOT in_directory THEN 'Only in a price file, which gives no location'
+        WHEN facility_id IN (FROM sister_locations) AND on_official_list
+            THEN 'NPI belongs to another location of the same company'
+        WHEN on_official_list AND address_agrees AND NOT npi_agrees
+            THEN 'Passed every check, but the NPI is registered at another address'
         WHEN on_official_list AND address_agrees THEN 'Passed every check'
         WHEN on_official_list AND is_po_box(address) THEN 'On an official list, address is a PO box'
         WHEN on_official_list THEN 'On an official list, address differs'
